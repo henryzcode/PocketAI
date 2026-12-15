@@ -1,5 +1,7 @@
 # PocketAI
 
+**English** | [简体中文](README_zh.md)
+
 **PocketAI** is an open-source, pocket-sized AI voice assistant firmware built for **ESP32-S3-N16R8**. It combines offline neural-network wake-word detection (ESP-SR WakeNet9 + Chinese MultiNet7 + VadNet1), real-time speech transcription while speaking, streaming OpenAI-compatible LLM replies, and a flicker-free monochrome WhatsApp-style chat interface on a 1.54" ST7789 IPS display.
 
 ---
