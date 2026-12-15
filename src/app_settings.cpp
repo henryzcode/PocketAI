@@ -1,0 +1,121 @@
+#include "app_settings.h"
+#include "embedded_settings.h"
+#include <Arduino.h>
+#include <cJSON.h>
+
+namespace {
+
+int getInt(const cJSON *obj, const char *key, int fallback) {
+    if (!obj) return fallback;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return (item && cJSON_IsNumber(item)) ? item->valueint : fallback;
+}
+
+float getFloat(const cJSON *obj, const char *key, float fallback) {
+    if (!obj) return fallback;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return (item && cJSON_IsNumber(item)) ? static_cast<float>(item->valuedouble) : fallback;
+}
+
+bool getBool(const cJSON *obj, const char *key, bool fallback) {
+    if (!obj) return fallback;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return (item && cJSON_IsBool(item)) ? cJSON_IsTrue(item) : fallback;
+}
+
+std::string getString(const cJSON *obj, const char *key, const std::string &fallback) {
+    if (!obj) return fallback;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return (item && cJSON_IsString(item) && item->valuestring) ? std::string(item->valuestring) : fallback;
+}
+
+}  // namespace
+
+bool AppSettings::load() {
+    cJSON *root = cJSON_Parse(kEmbeddedSettingsJson);
+    if (!root) {
+        Serial.println("[Settings] Failed to parse embedded settings.json, using defaults");
+        wakePhrases = {
+            {1, "xiao zhi xiao zhi", "小智小智"},
+            {2, "ni hao xiao zhi", "你好小智"},
+        };
+        return false;
+    }
+
+    const cJSON *lcd = cJSON_GetObjectItemCaseSensitive(root, "lcd");
+    lcdBrightness = static_cast<uint8_t>(getInt(lcd, "brightness", lcdBrightness));
+    lcdRotation = static_cast<uint8_t>(getInt(lcd, "rotation", lcdRotation));
+
+    const cJSON *audio = cJSON_GetObjectItemCaseSensitive(root, "audio");
+    sampleRate = static_cast<uint32_t>(getInt(audio, "sample_rate", sampleRate));
+    uploadSampleRate = static_cast<uint32_t>(getInt(audio, "upload_sample_rate", uploadSampleRate));
+    micGainShift = static_cast<uint8_t>(getInt(audio, "mic_gain_shift", micGainShift));
+
+    const cJSON *wake = cJSON_GetObjectItemCaseSensitive(root, "wake");
+    modelPartition = getString(wake, "model_partition", modelPartition);
+    wakenetThreshold = getFloat(wake, "wakenet_threshold", wakenetThreshold);
+    customWakeThreshold = getFloat(wake, "custom_wake_threshold", customWakeThreshold);
+    customWakeDurationMs = getInt(wake, "custom_wake_duration_ms", customWakeDurationMs);
+
+    wakePhrases.clear();
+    const cJSON *phrases = wake ? cJSON_GetObjectItemCaseSensitive(wake, "phrases") : nullptr;
+    if (phrases && cJSON_IsArray(phrases)) {
+        const cJSON *entry = nullptr;
+        cJSON_ArrayForEach(entry, phrases) {
+            WakePhraseConfig cfg;
+            cfg.id = getInt(entry, "id", 0);
+            cfg.pinyin = getString(entry, "pinyin", "");
+            cfg.display = getString(entry, "display", "");
+            if (cfg.id > 0 && !cfg.pinyin.empty()) {
+                if (cfg.display.empty()) cfg.display = cfg.pinyin;
+                wakePhrases.push_back(cfg);
+            }
+        }
+    }
+    if (wakePhrases.empty()) {
+        wakePhrases = {
+            {1, "xiao zhi xiao zhi", "小智小智"},
+            {2, "ni hao xiao zhi", "你好小智"},
+        };
+    }
+
+    const cJSON *vad = cJSON_GetObjectItemCaseSensitive(root, "vad");
+    vadMode = getInt(vad, "mode", vadMode);
+    vadMinNoiseMs = getInt(vad, "min_noise_ms", vadMinNoiseMs);
+    vadEnergyThresholdDb = getFloat(vad, "energy_threshold_db", vadEnergyThresholdDb);
+    wakeGuardMs = static_cast<uint32_t>(getInt(vad, "wake_guard_ms", wakeGuardMs));
+    preRollMs = static_cast<uint32_t>(getInt(vad, "pre_roll_ms", preRollMs));
+    minSpeechMs = static_cast<uint32_t>(getInt(vad, "min_speech_ms", minSpeechMs));
+    silenceTimeoutMs = static_cast<uint32_t>(getInt(vad, "silence_timeout_ms", silenceTimeoutMs));
+    noSpeechTimeoutMs = static_cast<uint32_t>(getInt(vad, "no_speech_timeout_ms", noSpeechTimeoutMs));
+    minRecordMs = static_cast<uint32_t>(getInt(vad, "min_record_ms", minRecordMs));
+    maxRecordMs = static_cast<uint32_t>(getInt(vad, "max_record_ms", maxRecordMs));
+
+    const cJSON *chat = cJSON_GetObjectItemCaseSensitive(root, "chat");
+    assistantName = getString(chat, "assistant_name", assistantName);
+    greeting = getString(chat, "greeting", greeting);
+    wakeHint = getString(chat, "wake_hint", wakeHint);
+    systemPrompt = getString(chat, "system_prompt", systemPrompt);
+    maxHistoryTurns = getInt(chat, "max_history_turns", maxHistoryTurns);
+    maxUiMessages = getInt(chat, "max_ui_messages", maxUiMessages);
+    sttLanguage = getString(chat, "stt_language", sttLanguage);
+    liveSttEnabled = getBool(chat, "live_stt_enabled", liveSttEnabled);
+    liveSttIntervalMs = static_cast<uint32_t>(getInt(chat, "live_stt_interval_ms", liveSttIntervalMs));
+    directAudio = getBool(chat, "direct_audio", directAudio);
+    llmStream = getBool(chat, "llm_stream", llmStream);
+    llmDisableThinking = getBool(chat, "llm_disable_thinking", llmDisableThinking);
+
+    const cJSON *ui = cJSON_GetObjectItemCaseSensitive(root, "ui");
+    bootText = getString(ui, "boot_text", bootText);
+    meterIntervalMs = static_cast<uint32_t>(getInt(ui, "meter_interval_ms", meterIntervalMs));
+    streamCharDelayMs = static_cast<uint32_t>(getInt(ui, "stream_char_delay_ms", streamCharDelayMs));
+
+    const cJSON *net = cJSON_GetObjectItemCaseSensitive(root, "network");
+    wifiTimeoutMs = static_cast<uint32_t>(getInt(net, "wifi_timeout_ms", wifiTimeoutMs));
+    httpTimeoutMs = static_cast<uint32_t>(getInt(net, "http_timeout_ms", httpTimeoutMs));
+
+    cJSON_Delete(root);
+    Serial.printf("[Settings] Loaded | gain_shift=%u | mn_thresh=%.2f | phrases=%u\n",
+                  micGainShift, customWakeThreshold, static_cast<unsigned>(wakePhrases.size()));
+    return true;
+}

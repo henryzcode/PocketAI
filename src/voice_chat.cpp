@@ -1,0 +1,1079 @@
+#include "voice_chat.h"
+#include "secrets_gen.h"
+#include <Arduino.h>
+#include <HTTPClient.h>
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <WiFiClientSecure.h>
+#include <cJSON.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/base64.h>
+#include <string.h>
+
+namespace {
+
+bool isNonEmpty(const char *s) {
+    return s != nullptr && s[0] != '\0';
+}
+
+bool isHttps(const char *url) {
+    return url != nullptr && strncmp(url, "https://", 8) == 0;
+}
+
+bool urlContains(const char *url, const char *needle) {
+    return url != nullptr && needle != nullptr && strstr(url, needle) != nullptr;
+}
+
+std::string trimWhitespace(const std::string &in) {
+    size_t start = 0;
+    while (start < in.size() &&
+           (in[start] == ' ' || in[start] == '\n' || in[start] == '\r' || in[start] == '\t')) {
+        ++start;
+    }
+    size_t end = in.size();
+    while (end > start &&
+           (in[end - 1] == ' ' || in[end - 1] == '\n' || in[end - 1] == '\r' || in[end - 1] == '\t')) {
+        --end;
+    }
+    return in.substr(start, end - start);
+}
+
+}  // namespace
+
+bool VoiceChat::isHallucination(const std::string &text) {
+    if (text.empty()) return true;
+    static const char *const kNoisePhrases[] = {
+        "请不吝点赞",
+        "订阅",
+        "明镜与点点",
+        "字幕由",
+        "谢谢观看",
+        "感谢观看",
+        "简体中文日常语音对话",
+    };
+    for (const char *p : kNoisePhrases) {
+        if (text.find(p) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VoiceChat::begin(const AppSettings &settings) {
+    settings_ = settings;
+    maxSamples_ = (settings_.sampleRate * settings_.maxRecordMs) / 1000;
+    if (maxSamples_ < settings_.sampleRate) {
+        maxSamples_ = settings_.sampleRate;
+    }
+
+    pcmBuf_ = static_cast<int16_t *>(
+        heap_caps_malloc(maxSamples_ * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (pcmBuf_ == nullptr) {
+        Serial.println("[VoiceChat] Failed to allocate PSRAM audio buffer");
+        return false;
+    }
+
+    preRollCap_ = (settings_.sampleRate * settings_.preRollMs) / 1000;
+    if (preRollCap_ > 0) {
+        preRollBuf_ = static_cast<int16_t *>(
+            heap_caps_malloc(preRollCap_ * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (preRollBuf_ == nullptr) {
+            preRollCap_ = 0;
+        }
+    }
+
+    eventQueue_ = xQueueCreate(32, sizeof(ChatEvent));
+    if (eventQueue_ == nullptr) {
+        return false;
+    }
+
+    return true;
+}
+
+void VoiceChat::connectWiFi() {
+    if (!isNonEmpty(SECRET_WIFI_SSID)) {
+        Serial.println("[VoiceChat] WIFI_SSID is empty in .env, running in offline mode");
+        return;
+    }
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(SECRET_WIFI_SSID, SECRET_WIFI_PASSWORD);
+
+    Serial.printf("[VoiceChat] Connecting WiFi '%s'", SECRET_WIFI_SSID);
+    const uint32_t start = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < settings_.wifiTimeoutMs) {
+        delay(200);
+        Serial.print(".");
+    }
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("[VoiceChat] WiFi connected, IP=%s\n", WiFi.localIP().toString().c_str());
+    } else {
+        Serial.println("[VoiceChat] WiFi connection timed out (will retry in background)");
+    }
+}
+
+bool VoiceChat::isWiFiConnected() const {
+    return WiFi.status() == WL_CONNECTED;
+}
+
+bool VoiceChat::hasApiConfig() const {
+    if (!isNonEmpty(SECRET_WIFI_SSID) || !isNonEmpty(SECRET_LLM_API_KEY)) {
+        return false;
+    }
+    if (!settings_.directAudio && !isNonEmpty(SECRET_STT_API_KEY)) {
+        return false;
+    }
+    return true;
+}
+
+void VoiceChat::startRecording() {
+    recordedSamples_ = 0;
+    lastSpeechSample_ = 0;
+    activeSpeechSamples_ = 0;
+    preRollWrite_ = 0;
+    preRollFilled_ = 0;
+    wakeCleared_ = false;
+    speechConfirmed_ = false;
+    recordDone_ = false;
+    lastTranscribedSamples_ = 0;
+    liveSnapSamples_ = 0;
+    liveTranscript_.clear();
+    const uint32_t now = millis();
+    recordStartMs_ = now;
+    lastSpeechMs_ = now;
+    lastLiveSttMs_ = now;
+    recording_ = true;
+}
+
+void VoiceChat::stopRecording() {
+    recording_ = false;
+    recordDone_ = true;
+}
+
+bool VoiceChat::hasValidSpeech() const {
+    const size_t minSamples = (settings_.sampleRate * settings_.minRecordMs) / 1000;
+    return speechConfirmed_ && recordedSamples_ >= minSamples;
+}
+
+void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad) {
+    if (!recording_ || pcm == nullptr || pcmBuf_ == nullptr || samples == 0) {
+        return;
+    }
+
+    const uint32_t now = millis();
+    const uint32_t elapsed = now - recordStartMs_;
+
+    // Phase 1: Ignore the trailing acoustic tail of the wake word itself
+    if (!wakeCleared_) {
+        if (elapsed < settings_.wakeGuardMs) {
+            return;
+        }
+        // Wait until wake-word VAD drops to silence once (or max +500ms fallback)
+        if (vad == VAD_SILENCE || elapsed >= settings_.wakeGuardMs + 500) {
+            wakeCleared_ = true;
+            recordStartMs_ = now;
+            lastSpeechMs_ = now;
+        } else {
+            return;
+        }
+    }
+
+    // Phase 2: Wait for genuine user speech (>= minSpeechMs) before confirming
+    if (!speechConfirmed_) {
+        if (preRollBuf_ != nullptr && preRollCap_ > 0) {
+            for (size_t i = 0; i < samples; ++i) {
+                preRollBuf_[preRollWrite_] = pcm[i];
+                preRollWrite_ = (preRollWrite_ + 1) % preRollCap_;
+            }
+            preRollFilled_ += samples;
+            if (preRollFilled_ > preRollCap_) preRollFilled_ = preRollCap_;
+        }
+
+        if (vad == VAD_SPEECH) {
+            activeSpeechSamples_ += samples;
+            lastSpeechMs_ = now;
+            const size_t needSamples = (settings_.sampleRate * settings_.minSpeechMs) / 1000;
+            if (activeSpeechSamples_ >= needSamples) {
+                speechConfirmed_ = true;
+                // Flush pre-roll ring buffer (which already includes these initial speech frames)
+                if (preRollBuf_ != nullptr && preRollFilled_ > 0) {
+                    size_t startIdx = (preRollFilled_ == preRollCap_) ? preRollWrite_ : 0;
+                    size_t firstPart = preRollCap_ - startIdx;
+                    if (firstPart > preRollFilled_) firstPart = preRollFilled_;
+                    size_t secondPart = preRollFilled_ - firstPart;
+
+                    size_t dstPos = 0;
+                    if (firstPart > 0 && dstPos + firstPart <= maxSamples_) {
+                        memcpy(pcmBuf_ + dstPos, preRollBuf_ + startIdx, firstPart * sizeof(int16_t));
+                        dstPos += firstPart;
+                    }
+                    if (secondPart > 0 && dstPos + secondPart <= maxSamples_) {
+                        memcpy(pcmBuf_ + dstPos, preRollBuf_, secondPart * sizeof(int16_t));
+                        dstPos += secondPart;
+                    }
+                    recordedSamples_ = dstPos;
+                    lastSpeechSample_ = dstPos;
+                }
+                lastLiveSttMs_ = now;
+            }
+        } else {
+            // Brief non-speech resets accidental click counter
+            activeSpeechSamples_ = 0;
+            if ((now - recordStartMs_) >= settings_.noSpeechTimeoutMs) {
+                recording_ = false;
+                recordDone_ = true;
+            }
+        }
+        return;
+    }
+
+    // Phase 3: Active speech recording with pause tolerance
+    const size_t current = recordedSamples_;
+    const size_t space = (current < maxSamples_) ? (maxSamples_ - current) : 0;
+    const size_t toCopy = (samples < space) ? samples : space;
+
+    if (toCopy > 0) {
+        memcpy(pcmBuf_ + current, pcm, toCopy * sizeof(int16_t));
+        recordedSamples_ = current + toCopy;
+    }
+
+    if (vad == VAD_SPEECH) {
+        lastSpeechMs_ = now;
+        lastSpeechSample_ = recordedSamples_;
+    }
+
+    const uint32_t recordedMs = static_cast<uint32_t>((recordedSamples_ * 1000ULL) / settings_.sampleRate);
+
+    if (recordedSamples_ >= maxSamples_) {
+        recording_ = false;
+        recordDone_ = true;
+    } else if (recordedMs >= settings_.minRecordMs && (now - lastSpeechMs_) >= settings_.silenceTimeoutMs) {
+        const size_t tailSamples = (settings_.sampleRate * 180) / 1000;
+        if (lastSpeechSample_ + tailSamples < recordedSamples_) {
+            recordedSamples_ = lastSpeechSample_ + tailSamples;
+        }
+        recording_ = false;
+        recordDone_ = true;
+    }
+}
+
+void VoiceChat::tickListening(uint32_t nowMs) {
+    if (!recording_ || !speechConfirmed_ || !settings_.liveSttEnabled || settings_.directAudio) {
+        return;
+    }
+    if (liveSttBusy_ || !isWiFiConnected() || !isNonEmpty(SECRET_STT_API_KEY)) {
+        return;
+    }
+
+    const size_t speechEnd = lastSpeechSample_;
+    const size_t minDeltaSamples = (settings_.sampleRate * 450) / 1000;
+    if (speechEnd <= lastTranscribedSamples_ + minDeltaSamples) {
+        return;
+    }
+
+    // Trigger either on regular interval OR right when user pauses briefly mid-sentence (450ms)
+    const bool intervalReached = (nowMs - lastLiveSttMs_) >= settings_.liveSttIntervalMs;
+    const bool briefPause = (nowMs - lastSpeechMs_) >= 450 && (nowMs - lastLiveSttMs_) >= 650;
+    if (!intervalReached && !briefPause) {
+        return;
+    }
+
+    const size_t tail = (settings_.sampleRate * 120) / 1000;
+    size_t snap = speechEnd + tail;
+    if (snap > recordedSamples_) snap = recordedSamples_;
+
+    liveSnapSamples_ = snap;
+    lastLiveSttMs_ = nowMs;
+    liveSttBusy_ = true;
+
+    BaseType_t ok = xTaskCreatePinnedToCore(liveSttTaskEntry, "live_stt", 10240, this, 3, nullptr, 1);
+    if (ok != pdPASS) {
+        liveSttBusy_ = false;
+    }
+}
+
+void VoiceChat::liveSttTaskEntry(void *arg) {
+    static_cast<VoiceChat *>(arg)->runLiveStt();
+    vTaskDelete(nullptr);
+}
+
+void VoiceChat::runLiveStt() {
+    const size_t snap = liveSnapSamples_;
+    std::string text;
+    std::string err;
+    const uint32_t t0 = millis();
+
+    if (transcribeSlice(snap, text, err)) {
+        text = trimWhitespace(text);
+        if (!text.empty() && !isHallucination(text)) {
+            liveTranscript_ = text;
+            lastTranscribedSamples_ = snap;
+            Serial.printf("[LiveSTT] (%lu ms) %s\n",
+                          static_cast<unsigned long>(millis() - t0), text.c_str());
+            postEvent(ChatEventType::USER_DRAFT, text);
+        }
+    }
+    liveSttBusy_ = false;
+}
+
+bool VoiceChat::startProcessing() {
+    if (processing_) {
+        return false;
+    }
+    processing_ = true;
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        workerTaskEntry, "chat_worker", 12288, this, 4, nullptr, 1);
+    if (ok != pdPASS) {
+        processing_ = false;
+        return false;
+    }
+    return true;
+}
+
+bool VoiceChat::pollEvent(ChatEvent &out) {
+    if (eventQueue_ == nullptr) {
+        return false;
+    }
+    return xQueueReceive(eventQueue_, &out, 0) == pdTRUE;
+}
+
+void VoiceChat::postEvent(ChatEventType type, const std::string &text) {
+    if (eventQueue_ == nullptr) {
+        return;
+    }
+    ChatEvent evt = {};
+    evt.type = type;
+    if (!text.empty()) {
+        strncpy(evt.text, text.c_str(), sizeof(evt.text) - 1);
+    }
+    xQueueSend(eventQueue_, &evt, pdMS_TO_TICKS(100));
+}
+
+void VoiceChat::postDeltaChunked(const std::string &chunk) {
+    size_t pos = 0;
+    const size_t total = chunk.size();
+    while (pos < total) {
+        size_t step = total - pos;
+        if (step > 200) {
+            step = 200;
+            while (step > 1 && (static_cast<unsigned char>(chunk[pos + step]) & 0xC0) == 0x80) {
+                --step;
+            }
+        }
+        postEvent(ChatEventType::ASSISTANT_DELTA, chunk.substr(pos, step));
+        pos += step;
+    }
+}
+
+void VoiceChat::workerTaskEntry(void *arg) {
+    static_cast<VoiceChat *>(arg)->runWorker();
+    vTaskDelete(nullptr);
+}
+
+void VoiceChat::runWorker() {
+    // Wait cleanly if a background live-STT request is finishing
+    const uint32_t waitStart = millis();
+    while (liveSttBusy_ && (millis() - waitStart) < 5000) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    if (!hasApiConfig()) {
+        postEvent(ChatEventType::ASSISTANT_MESSAGE, "请先在 .env 中填写 WiFi 和 API Key");
+        postEvent(ChatEventType::DONE);
+        processing_ = false;
+        return;
+    }
+
+    if (!isWiFiConnected()) {
+        postEvent(ChatEventType::ASSISTANT_MESSAGE, "Wi-Fi 未连接，请检查 .env 网络配置");
+        postEvent(ChatEventType::DONE);
+        processing_ = false;
+        return;
+    }
+
+    std::string errMsg;
+    if (settings_.directAudio) {
+        postEvent(ChatEventType::STATUS, "思考中...");
+        std::string userText;
+        std::string reply;
+        if (!queryLLMDirectAudio(userText, reply, errMsg)) {
+            if (reply.empty()) {
+                postEvent(ChatEventType::ASSISTANT_MESSAGE, errMsg.empty() ? "AI 响应失败" : errMsg);
+            }
+        } else {
+            Serial.printf("[DirectAudio] U=\"%s\" | AI=\"%s\"\n", userText.c_str(), reply.c_str());
+            if (!settings_.llmStream) {
+                if (!userText.empty()) postEvent(ChatEventType::USER_MESSAGE, userText);
+                postEvent(ChatEventType::ASSISTANT_MESSAGE, reply.empty() ? "收到" : reply);
+            }
+        }
+        postEvent(ChatEventType::DONE);
+        processing_ = false;
+        return;
+    }
+
+    // Check whether live STT already transcribed up to the end of speech
+    const size_t totalSamples = recordedSamples_;
+    const size_t freshThreshold = (settings_.sampleRate * 250) / 1000;
+    std::string userText = liveTranscript_;
+
+    if (userText.empty() || totalSamples > lastTranscribedSamples_ + freshThreshold) {
+        postEvent(ChatEventType::STATUS, "识别中...");
+        const uint32_t tStt = millis();
+        std::string finalText;
+        if (transcribeSlice(totalSamples, finalText, errMsg)) {
+            finalText = trimWhitespace(finalText);
+            if (!finalText.empty() && !isHallucination(finalText)) {
+                userText = finalText;
+            }
+            Serial.printf("[STT] (%lu ms) %s\n",
+                          static_cast<unsigned long>(millis() - tStt), userText.c_str());
+        } else if (userText.empty()) {
+            postEvent(ChatEventType::ASSISTANT_MESSAGE, errMsg.empty() ? "语音识别失败" : errMsg);
+            postEvent(ChatEventType::DONE);
+            processing_ = false;
+            return;
+        }
+    } else {
+        Serial.printf("[STT] Reused live transcript (0 ms): %s\n", userText.c_str());
+    }
+
+    if (userText.empty()) {
+        postEvent(ChatEventType::ASSISTANT_MESSAGE, "没听清，请再说一次");
+        postEvent(ChatEventType::DONE);
+        processing_ = false;
+        return;
+    }
+
+    postEvent(ChatEventType::USER_MESSAGE, userText);
+    postEvent(ChatEventType::STATUS, "思考中...");
+
+    std::string reply;
+    if (!queryLLM(userText, reply, errMsg)) {
+        if (reply.empty()) {
+            postEvent(ChatEventType::ASSISTANT_MESSAGE, errMsg.empty() ? "AI 响应失败" : errMsg);
+        }
+        postEvent(ChatEventType::DONE);
+        processing_ = false;
+        return;
+    }
+
+    reply = trimWhitespace(reply);
+    Serial.printf("[LLM] %s\n", reply.c_str());
+    if (!settings_.llmStream) {
+        postEvent(ChatEventType::ASSISTANT_MESSAGE, reply.empty() ? "收到" : reply);
+    }
+    postEvent(ChatEventType::DONE);
+    processing_ = false;
+}
+
+void VoiceChat::writeWavHeader(uint8_t *dst, uint32_t sampleRate, uint32_t pcmBytes) {
+    const uint32_t chunkSize = 36 + pcmBytes;
+    const uint32_t byteRate = sampleRate * 2;
+    const uint16_t audioFormat = 1;
+    const uint16_t numChannels = 1;
+    const uint16_t blockAlign = 2;
+    const uint16_t bitsPerSample = 16;
+    const uint32_t subchunk1Size = 16;
+
+    memcpy(dst + 0, "RIFF", 4);
+    memcpy(dst + 4, &chunkSize, 4);
+    memcpy(dst + 8, "WAVE", 4);
+    memcpy(dst + 12, "fmt ", 4);
+    memcpy(dst + 16, &subchunk1Size, 4);
+    memcpy(dst + 20, &audioFormat, 2);
+    memcpy(dst + 22, &numChannels, 2);
+    memcpy(dst + 24, &sampleRate, 4);
+    memcpy(dst + 28, &byteRate, 4);
+    memcpy(dst + 32, &blockAlign, 2);
+    memcpy(dst + 34, &bitsPerSample, 2);
+    memcpy(dst + 36, "data", 4);
+    memcpy(dst + 40, &pcmBytes, 4);
+}
+
+uint8_t *VoiceChat::buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint32_t &outSampleRate) const {
+    if (sampleCount == 0 || pcmBuf_ == nullptr) {
+        return nullptr;
+    }
+    if (sampleCount > maxSamples_) {
+        sampleCount = maxSamples_;
+    }
+
+    const bool downsample2x = (settings_.sampleRate == 16000 && settings_.uploadSampleRate == 8000);
+    const size_t dstSamples = downsample2x ? (sampleCount / 2) : sampleCount;
+    if (dstSamples == 0) {
+        return nullptr;
+    }
+    outSampleRate = downsample2x ? 8000 : settings_.sampleRate;
+    const uint32_t pcmBytes = static_cast<uint32_t>(dstSamples * sizeof(int16_t));
+    outWavBytes = 44 + pcmBytes;
+
+    uint8_t *wav = static_cast<uint8_t *>(
+        heap_caps_malloc(outWavBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (wav == nullptr) {
+        return nullptr;
+    }
+
+    writeWavHeader(wav, outSampleRate, pcmBytes);
+    int16_t *dstPcm = reinterpret_cast<int16_t *>(wav + 44);
+    if (downsample2x) {
+        for (size_t i = 0; i < dstSamples; ++i) {
+            int32_t avg = (static_cast<int32_t>(pcmBuf_[i * 2]) + static_cast<int32_t>(pcmBuf_[i * 2 + 1])) >> 1;
+            dstPcm[i] = static_cast<int16_t>(avg);
+        }
+    } else {
+        memcpy(dstPcm, pcmBuf_, pcmBytes);
+    }
+    return wav;
+}
+
+bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr) {
+    size_t wavBytes = 0;
+    uint32_t wavRate = 8000;
+    uint8_t *wav = buildWavPsram(sampleCount, wavBytes, wavRate);
+    if (wav == nullptr) {
+        outErr = "未录到有效声音";
+        return false;
+    }
+
+    const std::string boundary = "----PocketAIBoundary7e4a";
+    std::string head;
+    head += "--" + boundary + "\r\n";
+    head += "Content-Disposition: form-data; name=\"model\"\r\n\r\n";
+    head += std::string(SECRET_STT_MODEL) + "\r\n";
+    if (!settings_.sttLanguage.empty()) {
+        head += "--" + boundary + "\r\n";
+        head += "Content-Disposition: form-data; name=\"language\"\r\n\r\n";
+        head += settings_.sttLanguage + "\r\n";
+    }
+    head += "--" + boundary + "\r\n";
+    head += "Content-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n";
+    head += "--" + boundary + "\r\n";
+    head += "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n";
+    head += "Content-Type: audio/wav\r\n\r\n";
+
+    const std::string tail = "\r\n--" + boundary + "--\r\n";
+    const size_t totalLen = head.size() + wavBytes + tail.size();
+
+    uint8_t *body = static_cast<uint8_t *>(
+        heap_caps_malloc(totalLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (body == nullptr) {
+        heap_caps_free(wav);
+        outErr = "内存不足";
+        return false;
+    }
+
+    memcpy(body, head.data(), head.size());
+    memcpy(body + head.size(), wav, wavBytes);
+    memcpy(body + head.size() + wavBytes, tail.data(), tail.size());
+    heap_caps_free(wav);
+
+    HTTPClient http;
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    bool begun = false;
+    if (isHttps(SECRET_STT_API_URL)) {
+        tlsClient.setInsecure();
+        tlsClient.setTimeout(settings_.httpTimeoutMs);
+        tlsClient.setHandshakeTimeout(12);
+        begun = http.begin(tlsClient, SECRET_STT_API_URL);
+    } else {
+        begun = http.begin(plainClient, SECRET_STT_API_URL);
+    }
+
+    if (!begun) {
+        heap_caps_free(body);
+        outErr = "无法连接 STT 服务";
+        return false;
+    }
+
+    http.setConnectTimeout(10000);
+    http.setTimeout(settings_.httpTimeoutMs);
+    http.addHeader("Authorization", String("Bearer ") + SECRET_STT_API_KEY);
+    http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary.c_str());
+
+    const int code = http.POST(body, totalLen);
+    heap_caps_free(body);
+
+    if (code <= 0) {
+        Serial.printf("[STT] HTTP error: %s\n", http.errorToString(code).c_str());
+        http.end();
+        outErr = "STT 网络超时";
+        return false;
+    }
+
+    const String resp = http.getString();
+    http.end();
+
+    if (code < 200 || code >= 300) {
+        Serial.printf("[STT] HTTP %d: %s\n", code, resp.c_str());
+        outErr = "STT 接口错误 (" + std::to_string(code) + ")";
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(resp.c_str());
+    if (root == nullptr) {
+        outErr = "STT 返回解析失败";
+        return false;
+    }
+
+    const cJSON *txt = cJSON_GetObjectItemCaseSensitive(root, "text");
+    if (txt && cJSON_IsString(txt) && txt->valuestring) {
+        outText = txt->valuestring;
+    }
+    cJSON_Delete(root);
+    return true;
+}
+
+void VoiceChat::feedAssistantContent(const std::string &chunk, StreamContext &ctx) {
+    if (chunk.empty()) {
+        return;
+    }
+
+    if (ctx.firstToken) {
+        ctx.firstToken = false;
+        Serial.printf("[LLM] TTFT=%lu ms\n", static_cast<unsigned long>(millis() - ctx.startMs));
+        postEvent(ChatEventType::STATUS, "回复中...");
+    }
+
+    if (!ctx.directAudio || ctx.parsedHeader) {
+        ctx.assistantReply += chunk;
+        postDeltaChunked(chunk);
+        return;
+    }
+
+    ctx.headerBuf += chunk;
+
+    const size_t nl = ctx.headerBuf.find('\n');
+    if (nl != std::string::npos) {
+        std::string line1 = trimWhitespace(ctx.headerBuf.substr(0, nl));
+        std::string rest = ctx.headerBuf.substr(nl + 1);
+        ctx.headerBuf.clear();
+        ctx.parsedHeader = true;
+
+        bool hasPrefix = false;
+        std::string transcript;
+        if (line1.size() >= 2 && (line1[0] == 'U' || line1[0] == 'u') && line1[1] == ':') {
+            hasPrefix = true;
+            transcript = trimWhitespace(line1.substr(2));
+        } else if (line1.size() >= 4 && (line1[0] == 'U' || line1[0] == 'u') &&
+                   line1.compare(1, 3, "：") == 0) {
+            hasPrefix = true;
+            transcript = trimWhitespace(line1.substr(4));
+        }
+
+        if (hasPrefix) {
+            ctx.userTranscript = transcript;
+            if (!transcript.empty()) {
+                postEvent(ChatEventType::USER_MESSAGE, transcript);
+            }
+            if (!rest.empty()) {
+                ctx.assistantReply += rest;
+                postDeltaChunked(rest);
+            }
+        } else {
+            std::string combined = line1;
+            if (!rest.empty()) {
+                combined += "\n" + rest;
+            }
+            ctx.assistantReply += combined;
+            postDeltaChunked(combined);
+        }
+        return;
+    }
+
+    std::string trimmed = trimWhitespace(ctx.headerBuf);
+    if (trimmed.size() >= 4 && trimmed[0] != 'U' && trimmed[0] != 'u') {
+        ctx.parsedHeader = true;
+        ctx.assistantReply += ctx.headerBuf;
+        postDeltaChunked(ctx.headerBuf);
+        ctx.headerBuf.clear();
+    }
+}
+
+bool VoiceChat::handleSseLine(const std::string &line, StreamContext &ctx) {
+    if (line.size() < 5 || line.compare(0, 5, "data:") != 0) {
+        return true;
+    }
+
+    std::string data = trimWhitespace(line.substr(5));
+    if (data.empty()) {
+        return true;
+    }
+    if (data == "[DONE]") {
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(data.c_str());
+    if (root == nullptr) {
+        return true;
+    }
+
+    const cJSON *choices = cJSON_GetObjectItemCaseSensitive(root, "choices");
+    if (choices && cJSON_IsArray(choices) && cJSON_GetArraySize(choices) > 0) {
+        const cJSON *first = cJSON_GetArrayItem(choices, 0);
+        const cJSON *delta = first ? cJSON_GetObjectItemCaseSensitive(first, "delta") : nullptr;
+        const cJSON *content = delta ? cJSON_GetObjectItemCaseSensitive(delta, "content") : nullptr;
+        if (content && cJSON_IsString(content) && content->valuestring && content->valuestring[0]) {
+            feedAssistantContent(content->valuestring, ctx);
+        }
+    }
+    cJSON_Delete(root);
+    return true;
+}
+
+bool VoiceChat::readSseStream(NetworkClient &stream, bool isChunked, StreamContext &ctx) {
+    std::string lineBuf;
+    lineBuf.reserve(512);
+
+    auto feedBytes = [&](const uint8_t *buf, size_t len) -> bool {
+        for (size_t i = 0; i < len; ++i) {
+            char c = static_cast<char>(buf[i]);
+            if (c == '\r') continue;
+            if (c == '\n') {
+                if (!lineBuf.empty()) {
+                    bool keepGoing = handleSseLine(lineBuf, ctx);
+                    lineBuf.clear();
+                    if (!keepGoing) return false;
+                }
+            } else if (lineBuf.size() < 4096) {
+                lineBuf.push_back(c);
+            }
+        }
+        return true;
+    };
+
+    const uint32_t deadline = millis() + settings_.httpTimeoutMs;
+    uint8_t ioBuf[256];
+
+    if (!isChunked) {
+        while (millis() < deadline) {
+            int avail = stream.available();
+            if (avail > 0) {
+                size_t n = stream.readBytes(
+                    ioBuf, avail > static_cast<int>(sizeof(ioBuf)) ? sizeof(ioBuf) : avail);
+                if (n > 0 && !feedBytes(ioBuf, n)) {
+                    break;
+                }
+            } else {
+                if (!stream.connected()) {
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+        }
+    } else {
+        while (millis() < deadline) {
+            std::string sizeLine;
+            while (millis() < deadline) {
+                if (stream.available() > 0) {
+                    int ch = stream.read();
+                    if (ch < 0) continue;
+                    if (ch == '\n') break;
+                    if (ch != '\r') sizeLine.push_back(static_cast<char>(ch));
+                } else {
+                    if (!stream.connected()) {
+                        goto finish_stream;
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                }
+            }
+            sizeLine = trimWhitespace(sizeLine);
+            if (sizeLine.empty()) continue;
+
+            size_t semi = sizeLine.find(';');
+            if (semi != std::string::npos) sizeLine.resize(semi);
+            size_t chunkLen = strtoul(sizeLine.c_str(), nullptr, 16);
+            if (chunkLen == 0) {
+                break;
+            }
+
+            size_t remaining = chunkLen;
+            while (remaining > 0 && millis() < deadline) {
+                int avail = stream.available();
+                if (avail > 0) {
+                    size_t toRead = remaining < sizeof(ioBuf) ? remaining : sizeof(ioBuf);
+                    if (static_cast<size_t>(avail) < toRead) toRead = static_cast<size_t>(avail);
+                    size_t n = stream.readBytes(ioBuf, toRead);
+                    if (n > 0) {
+                        remaining -= n;
+                        if (!feedBytes(ioBuf, n)) {
+                            goto finish_stream;
+                        }
+                    }
+                } else {
+                    if (!stream.connected()) {
+                        goto finish_stream;
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                }
+            }
+
+            uint8_t crlf = 0;
+            while (crlf < 2 && millis() < deadline) {
+                if (stream.available() > 0) {
+                    int ch = stream.read();
+                    if (ch == '\n') break;
+                    ++crlf;
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(2));
+                }
+            }
+        }
+    }
+
+finish_stream:
+    if (!lineBuf.empty()) {
+        handleSseLine(lineBuf, ctx);
+    }
+    if (ctx.directAudio && !ctx.parsedHeader && !ctx.headerBuf.empty()) {
+        std::string fallback = trimWhitespace(ctx.headerBuf);
+        ctx.headerBuf.clear();
+        if (!fallback.empty()) {
+            ctx.assistantReply += fallback;
+            postDeltaChunked(fallback);
+        }
+    }
+    return !ctx.assistantReply.empty();
+}
+
+bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamContext &ctx, std::string &outErr) {
+    HTTPClient http;
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    const char *headerKeys[] = {"Transfer-Encoding"};
+
+    bool begun = false;
+    if (isHttps(SECRET_LLM_API_URL)) {
+        tlsClient.setInsecure();
+        tlsClient.setTimeout(settings_.httpTimeoutMs);
+        tlsClient.setHandshakeTimeout(12);
+        begun = http.begin(tlsClient, SECRET_LLM_API_URL);
+    } else {
+        begun = http.begin(plainClient, SECRET_LLM_API_URL);
+    }
+    if (!begun) {
+        outErr = "无法连接 LLM 服务";
+        return false;
+    }
+
+    http.collectHeaders(headerKeys, 1);
+    http.setConnectTimeout(10000);
+    http.setAcceptEncoding("identity");
+    http.setTimeout(settings_.httpTimeoutMs);
+    http.addHeader("Authorization", String("Bearer ") + SECRET_LLM_API_KEY);
+    http.addHeader("Content-Type", "application/json");
+    if (settings_.llmStream) {
+        http.addHeader("Accept", "text/event-stream");
+    }
+
+    const int code = http.POST(reinterpret_cast<uint8_t *>(const_cast<char *>(payload)), payloadLen);
+
+    if (code <= 0) {
+        Serial.printf("[LLM] HTTP error: %s\n", http.errorToString(code).c_str());
+        http.end();
+        outErr = "LLM 网络超时";
+        return false;
+    }
+
+    if (code < 200 || code >= 300) {
+        const String resp = http.getString();
+        Serial.printf("[LLM] HTTP %d: %s\n", code, resp.c_str());
+        http.end();
+        outErr = "LLM 接口错误 (" + std::to_string(code) + ")";
+        return false;
+    }
+
+    bool ok = false;
+    if (settings_.llmStream) {
+        String te = http.header("Transfer-Encoding");
+        te.toLowerCase();
+        const bool isChunked = (te.indexOf("chunked") >= 0) || (http.getSize() < 0);
+        NetworkClient *stream = http.getStreamPtr();
+        if (stream != nullptr) {
+            ok = readSseStream(*stream, isChunked, ctx);
+        }
+        http.end();
+        Serial.printf("[LLM] Stream total=%lu ms\n", static_cast<unsigned long>(millis() - ctx.startMs));
+    } else {
+        const String resp = http.getString();
+        http.end();
+        cJSON *root = cJSON_Parse(resp.c_str());
+        if (root != nullptr) {
+            const cJSON *choices = cJSON_GetObjectItemCaseSensitive(root, "choices");
+            if (choices && cJSON_IsArray(choices) && cJSON_GetArraySize(choices) > 0) {
+                const cJSON *first = cJSON_GetArrayItem(choices, 0);
+                const cJSON *msg = first ? cJSON_GetObjectItemCaseSensitive(first, "message") : nullptr;
+                const cJSON *content = msg ? cJSON_GetObjectItemCaseSensitive(msg, "content") : nullptr;
+                if (content && cJSON_IsString(content) && content->valuestring) {
+                    feedAssistantContent(content->valuestring, ctx);
+                    ok = !ctx.assistantReply.empty();
+                }
+            }
+            cJSON_Delete(root);
+        }
+    }
+
+    if (!ok) {
+        outErr = "LLM 返回为空";
+    }
+    return ok;
+}
+
+void VoiceChat::pushHistory(const std::string &userText, const std::string &reply) {
+    if (userText.empty() || reply.empty()) {
+        return;
+    }
+    history_.push_back({"user", userText});
+    history_.push_back({"assistant", reply});
+    const size_t maxEntries = static_cast<size_t>(settings_.maxHistoryTurns > 0 ? settings_.maxHistoryTurns * 2 : 12);
+    while (history_.size() > maxEntries) {
+        history_.erase(history_.begin(), history_.begin() + 2);
+    }
+}
+
+bool VoiceChat::queryLLMDirectAudio(std::string &outUserText, std::string &outReply, std::string &outErr) {
+    size_t wavBytes = 0;
+    uint32_t wavRate = 8000;
+    uint8_t *wav = buildWavPsram(recordedSamples_, wavBytes, wavRate);
+    if (wav == nullptr) {
+        outErr = "未录到有效声音";
+        return false;
+    }
+
+    const size_t b64Cap = ((wavBytes + 2) / 3) * 4 + 4;
+    unsigned char *b64 = static_cast<unsigned char *>(
+        heap_caps_malloc(b64Cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (b64 == nullptr) {
+        heap_caps_free(wav);
+        outErr = "内存不足";
+        return false;
+    }
+
+    size_t b64Len = 0;
+    int rc = mbedtls_base64_encode(b64, b64Cap, &b64Len, wav, wavBytes);
+    heap_caps_free(wav);
+    if (rc != 0) {
+        heap_caps_free(b64);
+        outErr = "音频编码失败";
+        return false;
+    }
+    b64[b64Len] = '\0';
+
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "model", SECRET_LLM_MODEL);
+    if (settings_.llmStream) {
+        cJSON_AddBoolToObject(req, "stream", true);
+    }
+    if (settings_.llmDisableThinking &&
+        urlContains(SECRET_LLM_API_URL, "generativelanguage.googleapis.com")) {
+        cJSON *extra = cJSON_AddObjectToObject(req, "extra_body");
+        cJSON *google = cJSON_AddObjectToObject(extra, "google");
+        cJSON *tcfg = cJSON_AddObjectToObject(google, "thinking_config");
+        cJSON_AddNumberToObject(tcfg, "thinking_budget", 0);
+    }
+
+    cJSON *messages = cJSON_AddArrayToObject(req, "messages");
+    std::string sysPrompt = settings_.systemPrompt;
+    sysPrompt += " 收到语音时，先在第一行严格输出「U:用户原话转写」，换行后再直接输出小智的简洁回复；如果没听清则第一行输出「U:」，第二行提示没听清。";
+    cJSON *sysMsg = cJSON_CreateObject();
+    cJSON_AddStringToObject(sysMsg, "role", "system");
+    cJSON_AddStringToObject(sysMsg, "content", sysPrompt.c_str());
+    cJSON_AddItemToArray(messages, sysMsg);
+
+    for (const auto &turn : history_) {
+        cJSON *m = cJSON_CreateObject();
+        cJSON_AddStringToObject(m, "role", turn.role.c_str());
+        cJSON_AddStringToObject(m, "content", turn.content.c_str());
+        cJSON_AddItemToArray(messages, m);
+    }
+
+    cJSON *usrMsg = cJSON_CreateObject();
+    cJSON_AddStringToObject(usrMsg, "role", "user");
+    cJSON *parts = cJSON_AddArrayToObject(usrMsg, "content");
+    cJSON *audioPart = cJSON_CreateObject();
+    cJSON_AddStringToObject(audioPart, "type", "input_audio");
+    cJSON *audioObj = cJSON_AddObjectToObject(audioPart, "input_audio");
+    cJSON_AddStringToObject(audioObj, "data", reinterpret_cast<const char *>(b64));
+    cJSON_AddStringToObject(audioObj, "format", "wav");
+    cJSON_AddItemToArray(parts, audioPart);
+    cJSON_AddItemToArray(messages, usrMsg);
+    heap_caps_free(b64);
+
+    char *payload = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (payload == nullptr) {
+        outErr = "请求构造失败";
+        return false;
+    }
+
+    StreamContext ctx;
+    ctx.directAudio = true;
+    ctx.startMs = millis();
+    const bool ok = executeLlmPost(payload, strlen(payload), ctx, outErr);
+    cJSON_free(payload);
+
+    outUserText = trimWhitespace(ctx.userTranscript);
+    outReply = trimWhitespace(ctx.assistantReply);
+    if (ok) {
+        pushHistory(outUserText, outReply);
+    }
+    return ok;
+}
+
+bool VoiceChat::queryLLM(const std::string &userText, std::string &outReply, std::string &outErr) {
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "model", SECRET_LLM_MODEL);
+    if (settings_.llmStream) {
+        cJSON_AddBoolToObject(req, "stream", true);
+    }
+    if (settings_.llmDisableThinking &&
+        urlContains(SECRET_LLM_API_URL, "generativelanguage.googleapis.com")) {
+        cJSON *extra = cJSON_AddObjectToObject(req, "extra_body");
+        cJSON *google = cJSON_AddObjectToObject(extra, "google");
+        cJSON *tcfg = cJSON_AddObjectToObject(google, "thinking_config");
+        cJSON_AddNumberToObject(tcfg, "thinking_budget", 0);
+    }
+
+    cJSON *messages = cJSON_AddArrayToObject(req, "messages");
+    if (!settings_.systemPrompt.empty()) {
+        cJSON *sysMsg = cJSON_CreateObject();
+        cJSON_AddStringToObject(sysMsg, "role", "system");
+        cJSON_AddStringToObject(sysMsg, "content", settings_.systemPrompt.c_str());
+        cJSON_AddItemToArray(messages, sysMsg);
+    }
+
+    for (const auto &turn : history_) {
+        cJSON *m = cJSON_CreateObject();
+        cJSON_AddStringToObject(m, "role", turn.role.c_str());
+        cJSON_AddStringToObject(m, "content", turn.content.c_str());
+        cJSON_AddItemToArray(messages, m);
+    }
+
+    cJSON *usrMsg = cJSON_CreateObject();
+    cJSON_AddStringToObject(usrMsg, "role", "user");
+    cJSON_AddStringToObject(usrMsg, "content", userText.c_str());
+    cJSON_AddItemToArray(messages, usrMsg);
+
+    char *payload = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (payload == nullptr) {
+        outErr = "请求构造失败";
+        return false;
+    }
+
+    StreamContext ctx;
+    ctx.directAudio = false;
+    ctx.startMs = millis();
+    const bool ok = executeLlmPost(payload, strlen(payload), ctx, outErr);
+    cJSON_free(payload);
+
+    outReply = trimWhitespace(ctx.assistantReply);
+    if (ok) {
+        pushHistory(userText, outReply);
+    }
+    return ok;
+}
