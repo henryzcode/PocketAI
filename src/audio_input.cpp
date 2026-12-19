@@ -4,11 +4,12 @@
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 
-bool AudioInput::begin(uint32_t sampleRate, uint8_t gainShift) {
+bool AudioInput::begin(uint32_t sampleRate, uint8_t gainShift, bool hpfEnabled) {
     if (rxHandle_ != nullptr) {
         return true;
     }
     gainShift_ = gainShift;
+    hpfEnabled_ = hpfEnabled;
 
     i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chanCfg.dma_desc_num = 6;
@@ -50,6 +51,8 @@ bool AudioInput::begin(uint32_t sampleRate, uint8_t gainShift) {
     }
 
     dcOffsetQ8_ = 0;
+    hpfPrevX_ = 0.0f;
+    hpfPrevY_ = 0.0f;
     return true;
 }
 
@@ -95,8 +98,17 @@ size_t AudioInput::readPcm16(int16_t *dst, size_t samples, uint32_t timeoutMs) {
     for (size_t i = 0; i < count; ++i) {
         int32_t s = rawBuf_[i] >> gainShift_;
 
-        dcOffsetQ8_ += s - (dcOffsetQ8_ >> 8);
-        s -= (dcOffsetQ8_ >> 8);
+        if (hpfEnabled_) {
+            // 1st-order high-pass filter (~80 Hz @ 16 kHz) removes DC & 50/60 Hz hum without thinning voice
+            const float x = static_cast<float>(s);
+            const float y = 0.969f * (hpfPrevY_ + x - hpfPrevX_);
+            hpfPrevX_ = x;
+            hpfPrevY_ = y;
+            s = static_cast<int32_t>(y);
+        } else {
+            dcOffsetQ8_ += s - (dcOffsetQ8_ >> 8);
+            s -= (dcOffsetQ8_ >> 8);
+        }
 
         if (s > 32767) s = 32767;
         else if (s < -32768) s = -32768;

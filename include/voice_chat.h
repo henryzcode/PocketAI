@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_settings.h"
+#include <esp_ns.h>
 #include <esp_vad.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -10,6 +11,7 @@
 #include <vector>
 
 class NetworkClient;
+class TtsEngine;
 
 enum class ChatEventType : uint8_t {
     STATUS,
@@ -28,6 +30,9 @@ struct ChatEvent {
 class VoiceChat {
   public:
     bool begin(const AppSettings &settings);
+    void setTtsEngine(TtsEngine *tts) { tts_ = tts; }
+    void setPlaybackActive(bool active) { playbackActive_ = active; }
+    bool isPlaybackActive() const { return playbackActive_; }
     void connectWiFi();
     bool isWiFiConnected() const;
     bool hasApiConfig() const;
@@ -36,7 +41,6 @@ class VoiceChat {
     void stopRecording();
     void onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad);
 
-    // Call periodically in LISTENING state to drive live background STT previews
     void tickListening(uint32_t nowMs);
 
     bool isRecording() const { return recording_; }
@@ -45,6 +49,9 @@ class VoiceChat {
     bool hasValidSpeech() const;
 
     bool startProcessing();
+    bool startSpeakText(const std::string &text);
+    void abortProcessing();
+    bool isProcessing() const { return processing_; }
     bool pollEvent(ChatEvent &out);
 
   private:
@@ -55,6 +62,7 @@ class VoiceChat {
 
     struct StreamContext {
         bool directAudio = false;
+        bool deferDisplay = false;
         bool parsedHeader = false;
         bool firstToken = true;
         uint32_t startMs = 0;
@@ -63,13 +71,25 @@ class VoiceChat {
         std::string assistantReply;
     };
 
+    enum class WorkerMode : uint8_t {
+        NONE,
+        CHAT,
+        SPEAK_ONLY,
+    };
+
     static void liveSttTaskEntry(void *arg);
     static void workerTaskEntry(void *arg);
 
     void runLiveStt();
+    void runWorkerLoop();
     void runWorker();
+    void runSpeakOnly();
+    void speakReplyIfReady(const std::string &text, bool syncText);
     void postEvent(ChatEventType type, const std::string &text = "");
     void postDeltaChunked(const std::string &chunk);
+
+    size_t denoiseFrame(const int16_t *in, size_t samples, int16_t *out, size_t outCap);
+    void updateNoiseFloor(float frameDb, vad_state_t vad, bool idleMode);
 
     uint8_t *buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint32_t &outSampleRate) const;
     bool transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr);
@@ -81,6 +101,7 @@ class VoiceChat {
     bool handleSseLine(const std::string &line, StreamContext &ctx);
     void feedAssistantContent(const std::string &chunk, StreamContext &ctx);
     void pushHistory(const std::string &userText, const std::string &reply);
+    static float computeRmsDb(const int16_t *pcm, size_t samples);
     static bool isHallucination(const std::string &text);
     static void writeWavHeader(uint8_t *dst, uint32_t sampleRate, uint32_t pcmBytes);
 
@@ -90,11 +111,25 @@ class VoiceChat {
     volatile size_t recordedSamples_ = 0;
     volatile size_t lastSpeechSample_ = 0;
     volatile size_t activeSpeechSamples_ = 0;
+    volatile size_t contSpeechSamples_ = 0;
 
     int16_t *preRollBuf_ = nullptr;
     size_t preRollCap_ = 0;
     size_t preRollWrite_ = 0;
     size_t preRollFilled_ = 0;
+
+    // Continuous 10 ms WebRTC NS Pro denoiser
+    static constexpr size_t NS_FRAME_SAMPLES = 160;
+    ns_handle_t nsInst_ = nullptr;
+    int16_t nsInBuf_[NS_FRAME_SAMPLES] = {0};
+    size_t nsInCount_ = 0;
+    int16_t nsOutBuf_[640] = {0};
+
+    // Adaptive ambient noise floor & foreground speech envelope (dBFS)
+    float noiseFloorDb_ = -58.0f;
+    float speechPeakDb_ = -90.0f;
+    float winMinDb_ = 0.0f;
+    uint16_t winFrames_ = 0;
 
     volatile bool recording_ = false;
     volatile bool recordDone_ = false;
@@ -105,12 +140,20 @@ class VoiceChat {
 
     // Live STT while speaking
     volatile bool liveSttBusy_ = false;
+    volatile uint32_t recordingEpoch_ = 0;
+    volatile uint32_t liveSnapEpoch_ = 0;
     volatile size_t liveSnapSamples_ = 0;
     volatile size_t lastTranscribedSamples_ = 0;
     uint32_t lastLiveSttMs_ = 0;
     std::string liveTranscript_;
 
     volatile bool processing_ = false;
+    volatile bool abortRequested_ = false;
+    volatile bool playbackActive_ = false;
+    volatile WorkerMode workerMode_ = WorkerMode::NONE;
+    TaskHandle_t workerTask_ = nullptr;
+    TtsEngine *tts_ = nullptr;
+    std::string pendingSpeakText_;
     QueueHandle_t eventQueue_ = nullptr;
     std::vector<HistoryTurn> history_;
 };

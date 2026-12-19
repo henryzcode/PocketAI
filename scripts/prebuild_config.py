@@ -91,6 +91,10 @@ def generate_secrets_header() -> None:
         ("SECRET_LLM_API_URL", "LLM_API_URL", "https://api.deepseek.com/v1/chat/completions"),
         ("SECRET_LLM_API_KEY", "LLM_API_KEY", ""),
         ("SECRET_LLM_MODEL", "LLM_MODEL", "deepseek-chat"),
+        ("SECRET_TTS_API_URL", "TTS_API_URL", ""),
+        ("SECRET_TTS_API_KEY", "TTS_API_KEY", ""),
+        ("SECRET_TTS_MODEL", "TTS_MODEL", ""),
+        ("SECRET_TTS_VOICE", "TTS_VOICE", ""),
     ]
 
     lines = [

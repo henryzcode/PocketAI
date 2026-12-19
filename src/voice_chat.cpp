@@ -1,5 +1,6 @@
 #include "voice_chat.h"
 #include "secrets_gen.h"
+#include "tts_engine.h"
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
@@ -7,6 +8,7 @@
 #include <WiFiClientSecure.h>
 #include <cJSON.h>
 #include <esp_heap_caps.h>
+#include <math.h>
 #include <mbedtls/base64.h>
 #include <string.h>
 
@@ -38,10 +40,56 @@ std::string trimWhitespace(const std::string &in) {
     return in.substr(start, end - start);
 }
 
+bool isPunctuationOnly(const std::string &text) {
+    static const char *const kSkip[] = {
+        "。", "，", "、", "？", "！", "…", "—", "“", "”", "‘", "’", "（", "）", "：", "；"
+    };
+    size_t i = 0;
+    while (i < text.size()) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c < 0x80) {
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                return false;
+            }
+            ++i;
+            continue;
+        }
+        bool matched = false;
+        for (const char *p : kSkip) {
+            size_t plen = strlen(p);
+            if (i + plen <= text.size() && text.compare(i, plen, p) == 0) {
+                i += plen;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
+float VoiceChat::computeRmsDb(const int16_t *pcm, size_t samples) {
+    if (pcm == nullptr || samples == 0) {
+        return -90.0f;
+    }
+    double sumSq = 0.0;
+    for (size_t i = 0; i < samples; ++i) {
+        const double v = static_cast<double>(pcm[i]);
+        sumSq += v * v;
+    }
+    const double rms = sqrt(sumSq / static_cast<double>(samples));
+    if (rms < 1.0) {
+        return -90.0f;
+    }
+    return static_cast<float>(20.0 * log10(rms / 32768.0));
+}
+
 bool VoiceChat::isHallucination(const std::string &text) {
-    if (text.empty()) return true;
+    if (text.empty() || isPunctuationOnly(text)) return true;
     static const char *const kNoisePhrases[] = {
         "请不吝点赞",
         "订阅",
@@ -49,7 +97,14 @@ bool VoiceChat::isHallucination(const std::string &text) {
         "字幕由",
         "谢谢观看",
         "感谢观看",
+        "谢谢大家",
+        "优优独播剧场",
+        "YoYo Television",
+        "Subtitles by",
+        "Amara.org",
+        "MBC",
         "简体中文日常语音对话",
+        "以下是普通话的句子",
     };
     for (const char *p : kNoisePhrases) {
         if (text.find(p) != std::string::npos) {
@@ -82,11 +137,34 @@ bool VoiceChat::begin(const AppSettings &settings) {
         }
     }
 
+    if (settings_.nsEnabled && settings_.sampleRate == 16000) {
+        int mode = settings_.nsMode;
+        if (mode < 0) mode = 0;
+        if (mode > 2) mode = 2;
+        nsInst_ = ns_pro_create(10, mode, static_cast<int>(settings_.sampleRate));
+        nsInCount_ = 0;
+        if (nsInst_ != nullptr) {
+            Serial.printf("[VoiceChat] WebRTC NS Pro ready (mode=%d, 10ms)\n", mode);
+        } else {
+            Serial.println("[VoiceChat] WebRTC NS Pro init failed, running without NS");
+        }
+    }
+
     eventQueue_ = xQueueCreate(32, sizeof(ChatEvent));
     if (eventQueue_ == nullptr) {
         return false;
     }
 
+    // Pin persistent chat_worker to Core 0 so TTS synthesis/I2S TX never competes with Core 1 DisplayUI
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        workerTaskEntry, "chat_worker", 12288, this, 4, &workerTask_, 0);
+    if (ok != pdPASS || workerTask_ == nullptr) {
+        Serial.println("[VoiceChat] Failed to create persistent worker task");
+        return false;
+    }
+
+    Serial.printf("[VoiceChat] Worker ready | Free internal heap=%lu B\n",
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     return true;
 }
 
@@ -130,11 +208,14 @@ bool VoiceChat::hasApiConfig() const {
 }
 
 void VoiceChat::startRecording() {
+    recordingEpoch_ = recordingEpoch_ + 1;
     recordedSamples_ = 0;
     lastSpeechSample_ = 0;
     activeSpeechSamples_ = 0;
+    contSpeechSamples_ = 0;
     preRollWrite_ = 0;
     preRollFilled_ = 0;
+    speechPeakDb_ = -90.0f;
     wakeCleared_ = false;
     speechConfirmed_ = false;
     recordDone_ = false;
@@ -146,6 +227,9 @@ void VoiceChat::startRecording() {
     lastSpeechMs_ = now;
     lastLiveSttMs_ = now;
     recording_ = true;
+    float thresh = noiseFloorDb_ + settings_.snrMarginDb;
+    if (settings_.vadEnergyThresholdDb > thresh) thresh = settings_.vadEnergyThresholdDb;
+    Serial.printf("[LISTENING] Start | floor=%.1f dB | thresh=%.1f dB\n", noiseFloorDb_, thresh);
 }
 
 void VoiceChat::stopRecording() {
@@ -158,47 +242,138 @@ bool VoiceChat::hasValidSpeech() const {
     return speechConfirmed_ && recordedSamples_ >= minSamples;
 }
 
+size_t VoiceChat::denoiseFrame(const int16_t *in, size_t samples, int16_t *out, size_t outCap) {
+    size_t produced = 0;
+    size_t offset = 0;
+
+    while (offset < samples) {
+        size_t need = NS_FRAME_SAMPLES - nsInCount_;
+        size_t avail = samples - offset;
+        size_t take = (avail < need) ? avail : need;
+        memcpy(nsInBuf_ + nsInCount_, in + offset, take * sizeof(int16_t));
+        nsInCount_ += take;
+        offset += take;
+
+        if (nsInCount_ == NS_FRAME_SAMPLES) {
+            if (produced + NS_FRAME_SAMPLES <= outCap) {
+                ns_process(nsInst_, nsInBuf_, out + produced);
+                produced += NS_FRAME_SAMPLES;
+            }
+            nsInCount_ = 0;
+        }
+    }
+    return produced;
+}
+
+void VoiceChat::updateNoiseFloor(float frameDb, vad_state_t vad, bool idleMode) {
+    if (frameDb < noiseFloorDb_) {
+        noiseFloorDb_ = 0.88f * noiseFloorDb_ + 0.12f * frameDb;
+    } else if (vad == VAD_SILENCE) {
+        noiseFloorDb_ = 0.985f * noiseFloorDb_ + 0.015f * frameDb;
+    }
+
+    if (idleMode) {
+        if (winFrames_ == 0 || frameDb < winMinDb_) {
+            winMinDb_ = frameDb;
+        }
+        ++winFrames_;
+        if (winFrames_ >= 48) {
+            if (winMinDb_ > noiseFloorDb_) {
+                noiseFloorDb_ = 0.70f * noiseFloorDb_ + 0.30f * winMinDb_;
+            }
+            winFrames_ = 0;
+            winMinDb_ = 0.0f;
+        }
+    }
+
+    if (noiseFloorDb_ < -72.0f) noiseFloorDb_ = -72.0f;
+    if (noiseFloorDb_ > -26.0f) noiseFloorDb_ = -26.0f;
+}
+
 void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad) {
-    if (!recording_ || pcm == nullptr || pcmBuf_ == nullptr || samples == 0) {
+    if (pcm == nullptr || samples == 0) {
+        return;
+    }
+
+    // Do not let speaker playback pollute NS noise spectrum or ambient noise floor
+    if (!recording_ && playbackActive_) {
+        return;
+    }
+
+    // Run continuous 10 ms NS Pro even in IDLE so its noise spectrum stays adapted
+    const int16_t *procPcm = pcm;
+    size_t procSamples = samples;
+    if (nsInst_ != nullptr) {
+        procSamples = denoiseFrame(pcm, samples, nsOutBuf_, sizeof(nsOutBuf_) / sizeof(nsOutBuf_[0]));
+        if (procSamples == 0) {
+            return;
+        }
+        procPcm = nsOutBuf_;
+    }
+
+    const float frameDb = computeRmsDb(procPcm, procSamples);
+
+    if (!recording_) {
+        updateNoiseFloor(frameDb, vad, true);
+        return;
+    }
+
+    if (pcmBuf_ == nullptr) {
         return;
     }
 
     const uint32_t now = millis();
     const uint32_t elapsed = now - recordStartMs_;
+    float floorThreshDb = noiseFloorDb_ + settings_.snrMarginDb;
+    if (settings_.vadEnergyThresholdDb > floorThreshDb) {
+        floorThreshDb = settings_.vadEnergyThresholdDb;
+    }
 
-    // Phase 1: Ignore the trailing acoustic tail of the wake word itself
+    // Phase 1: Ignore the brief trailing acoustic tail of the wake word
     if (!wakeCleared_) {
         if (elapsed < settings_.wakeGuardMs) {
             return;
         }
-        // Wait until wake-word VAD drops to silence once (or max +500ms fallback)
-        if (vad == VAD_SILENCE || elapsed >= settings_.wakeGuardMs + 500) {
+        if (vad == VAD_SILENCE || frameDb < floorThreshDb || elapsed >= settings_.wakeGuardMs + 220) {
             wakeCleared_ = true;
             recordStartMs_ = now;
             lastSpeechMs_ = now;
+            activeSpeechSamples_ = 0;
+            preRollWrite_ = 0;
+            preRollFilled_ = 0;
         } else {
             return;
         }
     }
 
-    // Phase 2: Wait for genuine user speech (>= minSpeechMs) before confirming
+    // Phase 2: Wait for foreground user speech above adaptive noise floor
     if (!speechConfirmed_) {
+        if (vad == VAD_SILENCE) {
+            updateNoiseFloor(frameDb, vad, false);
+        }
+
         if (preRollBuf_ != nullptr && preRollCap_ > 0) {
-            for (size_t i = 0; i < samples; ++i) {
-                preRollBuf_[preRollWrite_] = pcm[i];
+            for (size_t i = 0; i < procSamples; ++i) {
+                preRollBuf_[preRollWrite_] = procPcm[i];
                 preRollWrite_ = (preRollWrite_ + 1) % preRollCap_;
             }
-            preRollFilled_ += samples;
+            preRollFilled_ += procSamples;
             if (preRollFilled_ > preRollCap_) preRollFilled_ = preRollCap_;
         }
 
-        if (vad == VAD_SPEECH) {
-            activeSpeechSamples_ += samples;
+        const bool isFgSpeech = (vad == VAD_SPEECH) && (frameDb >= floorThreshDb);
+        if (isFgSpeech) {
+            activeSpeechSamples_ += procSamples;
             lastSpeechMs_ = now;
+            if (speechPeakDb_ < -80.0f) {
+                speechPeakDb_ = frameDb;
+            } else {
+                speechPeakDb_ = 0.75f * speechPeakDb_ + 0.25f * frameDb;
+            }
+
             const size_t needSamples = (settings_.sampleRate * settings_.minSpeechMs) / 1000;
             if (activeSpeechSamples_ >= needSamples) {
                 speechConfirmed_ = true;
-                // Flush pre-roll ring buffer (which already includes these initial speech frames)
                 if (preRollBuf_ != nullptr && preRollFilled_ > 0) {
                     size_t startIdx = (preRollFilled_ == preRollCap_) ? preRollWrite_ : 0;
                     size_t firstPart = preRollCap_ - startIdx;
@@ -217,11 +392,14 @@ void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad
                     recordedSamples_ = dstPos;
                     lastSpeechSample_ = dstPos;
                 }
+                contSpeechSamples_ = activeSpeechSamples_;
                 lastLiveSttMs_ = now;
+                Serial.printf("[LISTENING] Speech confirmed | frame=%.1f dB | floor=%.1f dB\n",
+                              frameDb, noiseFloorDb_);
             }
         } else {
-            // Brief non-speech resets accidental click counter
-            activeSpeechSamples_ = 0;
+            activeSpeechSamples_ =
+                (activeSpeechSamples_ > procSamples) ? (activeSpeechSamples_ - procSamples) : 0;
             if ((now - recordStartMs_) >= settings_.noSpeechTimeoutMs) {
                 recording_ = false;
                 recordDone_ = true;
@@ -230,19 +408,47 @@ void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad
         return;
     }
 
-    // Phase 3: Active speech recording with pause tolerance
+    // Phase 3: Active foreground speech recording with noise-immune endpointing
     const size_t current = recordedSamples_;
     const size_t space = (current < maxSamples_) ? (maxSamples_ - current) : 0;
-    const size_t toCopy = (samples < space) ? samples : space;
+    const size_t toCopy = (procSamples < space) ? procSamples : space;
 
     if (toCopy > 0) {
-        memcpy(pcmBuf_ + current, pcm, toCopy * sizeof(int16_t));
+        memcpy(pcmBuf_ + current, procPcm, toCopy * sizeof(int16_t));
         recordedSamples_ = current + toCopy;
     }
 
-    if (vad == VAD_SPEECH) {
-        lastSpeechMs_ = now;
-        lastSpeechSample_ = recordedSamples_;
+    float effectiveThreshDb = floorThreshDb;
+    const size_t settleSamples = (settings_.sampleRate * 400) / 1000;
+    if (recordedSamples_ >= settleSamples) {
+        const float dropThreshDb = speechPeakDb_ - settings_.speechDropDb;
+        if (dropThreshDb > effectiveThreshDb) {
+            effectiveThreshDb = dropThreshDb;
+        }
+    }
+
+    const bool isFgSpeech = (vad == VAD_SPEECH) && (frameDb >= effectiveThreshDb);
+    if (isFgSpeech) {
+        if (frameDb > speechPeakDb_) {
+            speechPeakDb_ = 0.80f * speechPeakDb_ + 0.20f * frameDb;
+        } else {
+            speechPeakDb_ = 0.985f * speechPeakDb_ + 0.015f * frameDb;
+        }
+
+        contSpeechSamples_ += procSamples;
+        const uint32_t gapMs = now - lastSpeechMs_;
+        const size_t minContSamples = (settings_.sampleRate * settings_.minContinueSpeechMs) / 1000;
+        if (gapMs <= 160 || contSpeechSamples_ >= minContSamples) {
+            lastSpeechMs_ = now;
+            lastSpeechSample_ = recordedSamples_;
+        }
+    } else {
+        contSpeechSamples_ = 0;
+        const float minPeak = floorThreshDb + 4.0f;
+        if (speechPeakDb_ > minPeak) {
+            speechPeakDb_ -= 0.06f;
+            if (speechPeakDb_ < minPeak) speechPeakDb_ = minPeak;
+        }
     }
 
     const uint32_t recordedMs = static_cast<uint32_t>((recordedSamples_ * 1000ULL) / settings_.sampleRate);
@@ -251,7 +457,7 @@ void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad
         recording_ = false;
         recordDone_ = true;
     } else if (recordedMs >= settings_.minRecordMs && (now - lastSpeechMs_) >= settings_.silenceTimeoutMs) {
-        const size_t tailSamples = (settings_.sampleRate * 180) / 1000;
+        const size_t tailSamples = (settings_.sampleRate * 160) / 1000;
         if (lastSpeechSample_ + tailSamples < recordedSamples_) {
             recordedSamples_ = lastSpeechSample_ + tailSamples;
         }
@@ -269,14 +475,13 @@ void VoiceChat::tickListening(uint32_t nowMs) {
     }
 
     const size_t speechEnd = lastSpeechSample_;
-    const size_t minDeltaSamples = (settings_.sampleRate * 450) / 1000;
+    const size_t minDeltaSamples = (settings_.sampleRate * 400) / 1000;
     if (speechEnd <= lastTranscribedSamples_ + minDeltaSamples) {
         return;
     }
 
-    // Trigger either on regular interval OR right when user pauses briefly mid-sentence (450ms)
     const bool intervalReached = (nowMs - lastLiveSttMs_) >= settings_.liveSttIntervalMs;
-    const bool briefPause = (nowMs - lastSpeechMs_) >= 450 && (nowMs - lastLiveSttMs_) >= 650;
+    const bool briefPause = (nowMs - lastSpeechMs_) >= 350 && (nowMs - lastLiveSttMs_) >= 500;
     if (!intervalReached && !briefPause) {
         return;
     }
@@ -285,13 +490,15 @@ void VoiceChat::tickListening(uint32_t nowMs) {
     size_t snap = speechEnd + tail;
     if (snap > recordedSamples_) snap = recordedSamples_;
 
+    liveSnapEpoch_ = recordingEpoch_;
     liveSnapSamples_ = snap;
     lastLiveSttMs_ = nowMs;
     liveSttBusy_ = true;
 
-    BaseType_t ok = xTaskCreatePinnedToCore(liveSttTaskEntry, "live_stt", 10240, this, 3, nullptr, 1);
+    BaseType_t ok = xTaskCreatePinnedToCore(liveSttTaskEntry, "live_stt", 8192, this, 3, nullptr, 1);
     if (ok != pdPASS) {
         liveSttBusy_ = false;
+        Serial.println("[LiveSTT] Skipped (low internal heap)");
     }
 }
 
@@ -301,6 +508,7 @@ void VoiceChat::liveSttTaskEntry(void *arg) {
 }
 
 void VoiceChat::runLiveStt() {
+    const uint32_t myEpoch = liveSnapEpoch_;
     const size_t snap = liveSnapSamples_;
     std::string text;
     std::string err;
@@ -308,7 +516,7 @@ void VoiceChat::runLiveStt() {
 
     if (transcribeSlice(snap, text, err)) {
         text = trimWhitespace(text);
-        if (!text.empty() && !isHallucination(text)) {
+        if (myEpoch == recordingEpoch_ && !text.empty() && !isHallucination(text)) {
             liveTranscript_ = text;
             lastTranscribedSamples_ = snap;
             Serial.printf("[LiveSTT] (%lu ms) %s\n",
@@ -319,18 +527,126 @@ void VoiceChat::runLiveStt() {
     liveSttBusy_ = false;
 }
 
+void VoiceChat::abortProcessing() {
+    abortRequested_ = true;
+    if (tts_ != nullptr) {
+        tts_->requestStop();
+    }
+    if (eventQueue_ != nullptr) {
+        xQueueReset(eventQueue_);
+    }
+}
+
 bool VoiceChat::startProcessing() {
+    if (workerTask_ == nullptr) {
+        return false;
+    }
     if (processing_) {
-        return false;
+        const uint32_t waitStart = millis();
+        while (processing_ && (millis() - waitStart) < 2000) {
+            delay(10);
+        }
+        if (processing_) {
+            Serial.println("[VoiceChat] Worker still busy, cannot start turn");
+            return false;
+        }
     }
+    abortRequested_ = false;
+    if (tts_ != nullptr) {
+        tts_->clearStop();
+    }
+    workerMode_ = WorkerMode::CHAT;
     processing_ = true;
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        workerTaskEntry, "chat_worker", 12288, this, 4, nullptr, 1);
-    if (ok != pdPASS) {
-        processing_ = false;
+    xTaskNotifyGive(workerTask_);
+    return true;
+}
+
+bool VoiceChat::startSpeakText(const std::string &text) {
+    if (workerTask_ == nullptr || processing_ || text.empty() ||
+        tts_ == nullptr || !tts_->isConfigured()) {
         return false;
     }
+    abortRequested_ = false;
+    tts_->clearStop();
+    pendingSpeakText_ = text;
+    workerMode_ = WorkerMode::SPEAK_ONLY;
+    processing_ = true;
+    xTaskNotifyGive(workerTask_);
     return true;
+}
+
+void VoiceChat::workerTaskEntry(void *arg) {
+    static_cast<VoiceChat *>(arg)->runWorkerLoop();
+    vTaskDelete(nullptr);
+}
+
+void VoiceChat::runWorkerLoop() {
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        const WorkerMode mode = workerMode_;
+        workerMode_ = WorkerMode::NONE;
+        if (mode == WorkerMode::CHAT) {
+            runWorker();
+        } else if (mode == WorkerMode::SPEAK_ONLY) {
+            runSpeakOnly();
+        }
+        processing_ = false;
+    }
+}
+
+void VoiceChat::runSpeakOnly() {
+    speakReplyIfReady(pendingSpeakText_, true);
+    pendingSpeakText_.clear();
+    if (!abortRequested_) {
+        postEvent(ChatEventType::DONE);
+    }
+    processing_ = false;
+}
+
+void VoiceChat::speakReplyIfReady(const std::string &text, bool syncText) {
+    if (abortRequested_ || text.empty()) {
+        return;
+    }
+    if (tts_ == nullptr || !tts_->isConfigured()) {
+        if (syncText && !settings_.llmStream) {
+            postEvent(ChatEventType::ASSISTANT_MESSAGE, text);
+        }
+        return;
+    }
+
+    struct SyncCtx {
+        VoiceChat *self;
+        bool anySent;
+    };
+    SyncCtx syncCtx = {this, false};
+    auto onDelta = [](const std::string &delta, void *arg) {
+        auto *c = static_cast<SyncCtx *>(arg);
+        if (!c->self->abortRequested_) {
+            c->anySent = true;
+            c->self->postDeltaChunked(delta);
+        }
+    };
+
+    postEvent(ChatEventType::STATUS, "播报中...");
+    playbackActive_ = true;
+    std::string ttsErr;
+    const bool ok = tts_->speak(
+        text, ttsErr,
+        syncText ? static_cast<TtsTextDeltaCallback>(onDelta) : nullptr,
+        syncText ? &syncCtx : nullptr);
+
+    if (!ok && !abortRequested_) {
+        if (!ttsErr.empty()) {
+            Serial.printf("[TTS] Speak failed: %s\n", ttsErr.c_str());
+        }
+        if (syncText && !syncCtx.anySent) {
+            postEvent(ChatEventType::ASSISTANT_MESSAGE, text);
+        }
+    }
+    if (!abortRequested_) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    playbackActive_ = false;
 }
 
 bool VoiceChat::pollEvent(ChatEvent &out) {
@@ -341,7 +657,7 @@ bool VoiceChat::pollEvent(ChatEvent &out) {
 }
 
 void VoiceChat::postEvent(ChatEventType type, const std::string &text) {
-    if (eventQueue_ == nullptr) {
+    if (eventQueue_ == nullptr || (abortRequested_ && type != ChatEventType::USER_DRAFT)) {
         return;
     }
     ChatEvent evt = {};
@@ -368,16 +684,18 @@ void VoiceChat::postDeltaChunked(const std::string &chunk) {
     }
 }
 
-void VoiceChat::workerTaskEntry(void *arg) {
-    static_cast<VoiceChat *>(arg)->runWorker();
-    vTaskDelete(nullptr);
-}
-
 void VoiceChat::runWorker() {
-    // Wait cleanly if a background live-STT request is finishing
+    const uint32_t recMs = static_cast<uint32_t>((recordedSamples_ * 1000ULL) / settings_.sampleRate);
+    Serial.printf("[VAD] Done | floor=%.1f dB | peak=%.1f dB | rec=%lu ms\n",
+                  noiseFloorDb_, speechPeakDb_, static_cast<unsigned long>(recMs));
+
     const uint32_t waitStart = millis();
-    while (liveSttBusy_ && (millis() - waitStart) < 5000) {
+    while (liveSttBusy_ && !abortRequested_ && (millis() - waitStart) < 8000) {
         vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (abortRequested_) {
+        processing_ = false;
+        return;
     }
 
     if (!hasApiConfig()) {
@@ -405,17 +723,17 @@ void VoiceChat::runWorker() {
             }
         } else {
             Serial.printf("[DirectAudio] U=\"%s\" | AI=\"%s\"\n", userText.c_str(), reply.c_str());
-            if (!settings_.llmStream) {
+            if (!settings_.llmStream && (tts_ == nullptr || !tts_->isConfigured())) {
                 if (!userText.empty()) postEvent(ChatEventType::USER_MESSAGE, userText);
                 postEvent(ChatEventType::ASSISTANT_MESSAGE, reply.empty() ? "收到" : reply);
             }
+            speakReplyIfReady(reply.empty() ? "收到" : reply, true);
         }
         postEvent(ChatEventType::DONE);
         processing_ = false;
         return;
     }
 
-    // Check whether live STT already transcribed up to the end of speech
     const size_t totalSamples = recordedSamples_;
     const size_t freshThreshold = (settings_.sampleRate * 250) / 1000;
     std::string userText = liveTranscript_;
@@ -441,6 +759,11 @@ void VoiceChat::runWorker() {
         Serial.printf("[STT] Reused live transcript (0 ms): %s\n", userText.c_str());
     }
 
+    if (abortRequested_) {
+        processing_ = false;
+        return;
+    }
+
     if (userText.empty()) {
         postEvent(ChatEventType::ASSISTANT_MESSAGE, "没听清，请再说一次");
         postEvent(ChatEventType::DONE);
@@ -453,6 +776,10 @@ void VoiceChat::runWorker() {
 
     std::string reply;
     if (!queryLLM(userText, reply, errMsg)) {
+        if (abortRequested_) {
+            processing_ = false;
+            return;
+        }
         if (reply.empty()) {
             postEvent(ChatEventType::ASSISTANT_MESSAGE, errMsg.empty() ? "AI 响应失败" : errMsg);
         }
@@ -461,12 +788,21 @@ void VoiceChat::runWorker() {
         return;
     }
 
+    if (abortRequested_) {
+        processing_ = false;
+        return;
+    }
+
     reply = trimWhitespace(reply);
     Serial.printf("[LLM] %s\n", reply.c_str());
-    if (!settings_.llmStream) {
-        postEvent(ChatEventType::ASSISTANT_MESSAGE, reply.empty() ? "收到" : reply);
+    const std::string finalReply = reply.empty() ? "收到" : reply;
+    if (!settings_.llmStream && (tts_ == nullptr || !tts_->isConfigured())) {
+        postEvent(ChatEventType::ASSISTANT_MESSAGE, finalReply);
     }
-    postEvent(ChatEventType::DONE);
+    speakReplyIfReady(finalReply, true);
+    if (!abortRequested_) {
+        postEvent(ChatEventType::DONE);
+    }
     processing_ = false;
 }
 
@@ -517,12 +853,35 @@ uint8_t *VoiceChat::buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint3
         return nullptr;
     }
 
+    // Gentle peak normalization toward -3 dBFS (capped at 3.5x so quiet noise is never over-boosted)
+    int32_t maxAbs = 0;
+    for (size_t i = 0; i < sampleCount; ++i) {
+        int32_t v = pcmBuf_[i];
+        if (v < 0) v = -v;
+        if (v > maxAbs) maxAbs = v;
+    }
+    float normGain = 1.0f;
+    if (maxAbs > 400 && maxAbs < 23000) {
+        normGain = 23000.0f / static_cast<float>(maxAbs);
+        if (normGain > 3.5f) normGain = 3.5f;
+    }
+
     writeWavHeader(wav, outSampleRate, pcmBytes);
     int16_t *dstPcm = reinterpret_cast<int16_t *>(wav + 44);
     if (downsample2x) {
         for (size_t i = 0; i < dstSamples; ++i) {
-            int32_t avg = (static_cast<int32_t>(pcmBuf_[i * 2]) + static_cast<int32_t>(pcmBuf_[i * 2 + 1])) >> 1;
-            dstPcm[i] = static_cast<int16_t>(avg);
+            float avg = 0.5f * (static_cast<float>(pcmBuf_[i * 2]) + static_cast<float>(pcmBuf_[i * 2 + 1]));
+            int32_t s = static_cast<int32_t>(avg * normGain);
+            if (s > 32767) s = 32767;
+            else if (s < -32768) s = -32768;
+            dstPcm[i] = static_cast<int16_t>(s);
+        }
+    } else if (normGain > 1.05f) {
+        for (size_t i = 0; i < dstSamples; ++i) {
+            int32_t s = static_cast<int32_t>(static_cast<float>(pcmBuf_[i]) * normGain);
+            if (s > 32767) s = 32767;
+            else if (s < -32768) s = -32768;
+            dstPcm[i] = static_cast<int16_t>(s);
         }
     } else {
         memcpy(dstPcm, pcmBuf_, pcmBytes);
@@ -532,7 +891,7 @@ uint8_t *VoiceChat::buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint3
 
 bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr) {
     size_t wavBytes = 0;
-    uint32_t wavRate = 8000;
+    uint32_t wavRate = 16000;
     uint8_t *wav = buildWavPsram(sampleCount, wavBytes, wavRate);
     if (wav == nullptr) {
         outErr = "未录到有效声音";
@@ -548,6 +907,11 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
         head += "--" + boundary + "\r\n";
         head += "Content-Disposition: form-data; name=\"language\"\r\n\r\n";
         head += settings_.sttLanguage + "\r\n";
+        if (settings_.sttLanguage == "zh") {
+            head += "--" + boundary + "\r\n";
+            head += "Content-Disposition: form-data; name=\"prompt\"\r\n\r\n";
+            head += "以下是普通话的句子。\r\n";
+        }
     }
     head += "--" + boundary + "\r\n";
     head += "Content-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n";
@@ -641,7 +1005,9 @@ void VoiceChat::feedAssistantContent(const std::string &chunk, StreamContext &ct
 
     if (!ctx.directAudio || ctx.parsedHeader) {
         ctx.assistantReply += chunk;
-        postDeltaChunked(chunk);
+        if (!ctx.deferDisplay) {
+            postDeltaChunked(chunk);
+        }
         return;
     }
 
@@ -672,7 +1038,9 @@ void VoiceChat::feedAssistantContent(const std::string &chunk, StreamContext &ct
             }
             if (!rest.empty()) {
                 ctx.assistantReply += rest;
-                postDeltaChunked(rest);
+                if (!ctx.deferDisplay) {
+                    postDeltaChunked(rest);
+                }
             }
         } else {
             std::string combined = line1;
@@ -680,7 +1048,9 @@ void VoiceChat::feedAssistantContent(const std::string &chunk, StreamContext &ct
                 combined += "\n" + rest;
             }
             ctx.assistantReply += combined;
-            postDeltaChunked(combined);
+            if (!ctx.deferDisplay) {
+                postDeltaChunked(combined);
+            }
         }
         return;
     }
@@ -689,7 +1059,9 @@ void VoiceChat::feedAssistantContent(const std::string &chunk, StreamContext &ct
     if (trimmed.size() >= 4 && trimmed[0] != 'U' && trimmed[0] != 'u') {
         ctx.parsedHeader = true;
         ctx.assistantReply += ctx.headerBuf;
-        postDeltaChunked(ctx.headerBuf);
+        if (!ctx.deferDisplay) {
+            postDeltaChunked(ctx.headerBuf);
+        }
         ctx.headerBuf.clear();
     }
 }
@@ -750,25 +1122,25 @@ bool VoiceChat::readSseStream(NetworkClient &stream, bool isChunked, StreamConte
     uint8_t ioBuf[256];
 
     if (!isChunked) {
-        while (millis() < deadline) {
+        while (millis() < deadline && !abortRequested_) {
             int avail = stream.available();
             if (avail > 0) {
-                size_t n = stream.readBytes(
-                    ioBuf, avail > static_cast<int>(sizeof(ioBuf)) ? sizeof(ioBuf) : avail);
-                if (n > 0 && !feedBytes(ioBuf, n)) {
+                size_t toRead = avail > static_cast<int>(sizeof(ioBuf)) ? sizeof(ioBuf) : static_cast<size_t>(avail);
+                int n = stream.read(ioBuf, toRead);
+                if (n > 0 && !feedBytes(ioBuf, static_cast<size_t>(n))) {
                     break;
                 }
             } else {
                 if (!stream.connected()) {
                     break;
                 }
-                vTaskDelay(pdMS_TO_TICKS(5));
+                vTaskDelay(pdMS_TO_TICKS(2));
             }
         }
     } else {
-        while (millis() < deadline) {
+        while (millis() < deadline && !abortRequested_) {
             std::string sizeLine;
-            while (millis() < deadline) {
+            while (millis() < deadline && !abortRequested_) {
                 if (stream.available() > 0) {
                     int ch = stream.read();
                     if (ch < 0) continue;
@@ -778,9 +1150,10 @@ bool VoiceChat::readSseStream(NetworkClient &stream, bool isChunked, StreamConte
                     if (!stream.connected()) {
                         goto finish_stream;
                     }
-                    vTaskDelay(pdMS_TO_TICKS(5));
+                    vTaskDelay(pdMS_TO_TICKS(2));
                 }
             }
+            if (abortRequested_) goto finish_stream;
             sizeLine = trimWhitespace(sizeLine);
             if (sizeLine.empty()) continue;
 
@@ -792,15 +1165,15 @@ bool VoiceChat::readSseStream(NetworkClient &stream, bool isChunked, StreamConte
             }
 
             size_t remaining = chunkLen;
-            while (remaining > 0 && millis() < deadline) {
+            while (remaining > 0 && millis() < deadline && !abortRequested_) {
                 int avail = stream.available();
                 if (avail > 0) {
                     size_t toRead = remaining < sizeof(ioBuf) ? remaining : sizeof(ioBuf);
                     if (static_cast<size_t>(avail) < toRead) toRead = static_cast<size_t>(avail);
-                    size_t n = stream.readBytes(ioBuf, toRead);
+                    int n = stream.read(ioBuf, toRead);
                     if (n > 0) {
-                        remaining -= n;
-                        if (!feedBytes(ioBuf, n)) {
+                        remaining -= static_cast<size_t>(n);
+                        if (!feedBytes(ioBuf, static_cast<size_t>(n))) {
                             goto finish_stream;
                         }
                     }
@@ -808,18 +1181,18 @@ bool VoiceChat::readSseStream(NetworkClient &stream, bool isChunked, StreamConte
                     if (!stream.connected()) {
                         goto finish_stream;
                     }
-                    vTaskDelay(pdMS_TO_TICKS(5));
+                    vTaskDelay(pdMS_TO_TICKS(2));
                 }
             }
 
             uint8_t crlf = 0;
-            while (crlf < 2 && millis() < deadline) {
+            while (crlf < 2 && millis() < deadline && !abortRequested_) {
                 if (stream.available() > 0) {
                     int ch = stream.read();
                     if (ch == '\n') break;
                     ++crlf;
                 } else {
-                    vTaskDelay(pdMS_TO_TICKS(2));
+                    vTaskDelay(pdMS_TO_TICKS(1));
                 }
             }
         }
@@ -937,7 +1310,7 @@ void VoiceChat::pushHistory(const std::string &userText, const std::string &repl
 
 bool VoiceChat::queryLLMDirectAudio(std::string &outUserText, std::string &outReply, std::string &outErr) {
     size_t wavBytes = 0;
-    uint32_t wavRate = 8000;
+    uint32_t wavRate = 16000;
     uint8_t *wav = buildWavPsram(recordedSamples_, wavBytes, wavRate);
     if (wav == nullptr) {
         outErr = "未录到有效声音";
@@ -1012,6 +1385,7 @@ bool VoiceChat::queryLLMDirectAudio(std::string &outUserText, std::string &outRe
 
     StreamContext ctx;
     ctx.directAudio = true;
+    ctx.deferDisplay = (tts_ != nullptr && tts_->isConfigured());
     ctx.startMs = millis();
     const bool ok = executeLlmPost(payload, strlen(payload), ctx, outErr);
     cJSON_free(payload);
@@ -1067,6 +1441,7 @@ bool VoiceChat::queryLLM(const std::string &userText, std::string &outReply, std
 
     StreamContext ctx;
     ctx.directAudio = false;
+    ctx.deferDisplay = (tts_ != nullptr && tts_->isConfigured());
     ctx.startMs = millis();
     const bool ok = executeLlmPost(payload, strlen(payload), ctx, outErr);
     cJSON_free(payload);

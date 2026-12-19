@@ -1,6 +1,7 @@
 #include "display_ui.h"
 #include "pins.h"
 #include <LovyanGFX.hpp>
+#include <algorithm>
 
 namespace {
 
@@ -66,28 +67,36 @@ PocketLGFX tft;
 LGFX_Sprite canvas(&tft);
 bool spriteReady = false;
 
-// Minimalist monochrome palette (black background, white text, zero blue)
-constexpr uint16_t COL_BG         = 0x0000;  // #000000
-constexpr uint16_t COL_TEXT       = 0xFFFF;  // #FFFFFF
-constexpr uint16_t COL_MUTED      = 0xAD55;  // #AAAAAA
-constexpr uint16_t COL_DIVIDER    = 0x2945;  // #282828
-constexpr uint16_t COL_BUBBLE_AI  = 0x18C3;  // #181818 (left incoming bubble)
-constexpr uint16_t COL_BUBBLE_USR = 0x3186;  // #303030 (right outgoing bubble)
-constexpr uint16_t COL_BORDER_AI  = 0x39E7;  // #383838
-constexpr uint16_t COL_BORDER_USR = 0x6B4D;  // #686868
+// Pure monochrome OLED-style palette (reference: pocket_oled_display.cc)
+constexpr uint16_t COL_BG    = 0x0000;
+constexpr uint16_t COL_WHITE = 0xFFFF;
+constexpr uint16_t COL_MUTED = 0xAD55;
 
-constexpr int HEADER_H       = 26;
-constexpr int FOOTER_H       = 24;
-constexpr int CHAT_TOP       = HEADER_H + 4;
-constexpr int CHAT_BOTTOM    = pins::LCD_HEIGHT - FOOTER_H - 4;
-constexpr int LINE_H         = 19;
-constexpr int BUBBLE_PAD_X   = 8;
-constexpr int BUBBLE_PAD_Y   = 5;
-constexpr int BUBBLE_GAP     = 7;
-constexpr int BUBBLE_MARGIN  = 6;
-constexpr int BUBBLE_MAX_W   = 188;
-constexpr int BUBBLE_RADIUS  = 8;
-constexpr int METER_Y        = pins::LCD_HEIGHT - 3;
+// 240x240 layout: upper 182 px animated robot eyes, lower 58 px clean subtitle/status
+constexpr uint32_t ANIM_PERIOD_MS = 50;  // 20 fps smooth eye animation
+constexpr int FACE_H              = 182;
+constexpr int EYE_W               = 74;
+constexpr int EYE_H               = 72;
+constexpr int EYE_GAP             = 24;
+constexpr int EYE_RADIUS          = 18;
+constexpr int MAX_LOOK_X          = 16;
+constexpr int MAX_LOOK_Y          = 10;
+constexpr int SUBTITLE_TOP        = 188;
+constexpr int SUBTITLE_LINE_H     = 22;
+constexpr int SUBTITLE_MAX_W      = 224;
+
+int easeStep(int current, int target) {
+    const int delta = target - current;
+    if (delta == 0) {
+        return current;
+    }
+    if (delta > 0) {
+        const int step = std::max(1, (delta + 2) / 3);
+        return std::min(target, current + step);
+    }
+    const int step = std::min(-1, (delta - 2) / 3);
+    return std::max(target, current + step);
+}
 
 size_t utf8CharLen(unsigned char c) {
     if ((c & 0x80) == 0x00) return 1;
@@ -95,6 +104,70 @@ size_t utf8CharLen(unsigned char c) {
     if ((c & 0xF0) == 0xE0) return 3;
     if ((c & 0xF8) == 0xF0) return 4;
     return 1;
+}
+
+uint32_t decodeUtf8(const std::string &s, size_t pos, size_t len) {
+    const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+    if (len == 1) return c0;
+    if (len == 2) {
+        return ((c0 & 0x1F) << 6) | (static_cast<unsigned char>(s[pos + 1]) & 0x3F);
+    }
+    if (len == 3) {
+        return ((c0 & 0x0F) << 12) |
+               ((static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6) |
+               (static_cast<unsigned char>(s[pos + 2]) & 0x3F);
+    }
+    if (len == 4) {
+        return ((c0 & 0x07) << 18) |
+               ((static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12) |
+               ((static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6) |
+               (static_cast<unsigned char>(s[pos + 3]) & 0x3F);
+    }
+    return 0;
+}
+
+std::string sanitizeForFont(const std::string &text) {
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+
+    while (i < text.size()) {
+        size_t len = utf8CharLen(static_cast<unsigned char>(text[i]));
+        if (i + len > text.size()) {
+            break;
+        }
+        const uint32_t cp = decodeUtf8(text, i, len);
+
+        if (cp == '\n' || cp == '\t' || cp == 0x00A0 || cp == 0x3000) {
+            out.push_back(' ');
+        } else if (cp < 0x20 || cp == 0x7F || cp == 0xFEFF) {
+            // Skip control / BOM bytes
+        } else if (cp == 0x2026) {
+            out += "...";
+        } else if (cp == 0x2014 || cp == 0x2013) {
+            out.push_back('-');
+        } else if (cp == 0x00B7 || cp == 0x2022) {
+            out.push_back('.');
+        } else if (cp == 0x201C || cp == 0x201D) {
+            out.push_back('"');
+        } else if (cp == 0x2018 || cp == 0x2019) {
+            out.push_back('\'');
+        } else if (cp == 0x300C || cp == 0x300E) {
+            out.push_back('[');
+        } else if (cp == 0x300D || cp == 0x300F) {
+            out.push_back(']');
+        } else if (cp <= 0xFFFF) {
+            lgfx::FontMetrics fm;
+            fonts::efontCN_16.getDefaultMetric(&fm);
+            if (fonts::efontCN_16.updateFontMetric(&fm, static_cast<uint16_t>(cp))) {
+                out.append(text, i, len);
+            } else if (cp >= 0xFF01 && cp <= 0xFF5E) {
+                out.push_back(static_cast<char>(cp - 0xFEE0));
+            }
+        }
+        i += len;
+    }
+    return out;
 }
 
 }  // namespace
@@ -116,26 +189,15 @@ void DisplayUI::begin(uint8_t brightness, uint8_t rotation) {
     tft.setTextSize(1.0f);
 }
 
-void DisplayUI::setAssistantName(const std::string &name) {
-    if (!name.empty()) {
-        assistantName_ = name;
-    }
-}
-
-void DisplayUI::setMaxMessages(size_t maxCount) {
-    maxMessages_ = (maxCount > 0) ? maxCount : 12;
-}
-
 void DisplayUI::showBoot(const char *text) {
-    chatVisible_ = false;
-    lastBarWidth_ = -1;
+    faceVisible_ = false;
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
     g.fillScreen(COL_BG);
     g.setFont(&fonts::efontCN_16);
     g.setTextSize(1.0f);
-    g.setTextColor(COL_TEXT, COL_BG);
+    g.setTextColor(COL_WHITE, COL_BG);
     g.setTextDatum(middle_center);
     g.drawString((text && text[0]) ? text : "加载中……", pins::LCD_WIDTH / 2, pins::LCD_HEIGHT / 2);
 
@@ -145,8 +207,7 @@ void DisplayUI::showBoot(const char *text) {
 }
 
 void DisplayUI::showError(const char *line1, const char *line2) {
-    chatVisible_ = false;
-    lastBarWidth_ = -1;
+    faceVisible_ = false;
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
@@ -154,7 +215,7 @@ void DisplayUI::showError(const char *line1, const char *line2) {
     g.setFont(&fonts::efontCN_16);
     g.setTextSize(1.0f);
     g.setTextDatum(middle_center);
-    g.setTextColor(COL_TEXT, COL_BG);
+    g.setTextColor(COL_WHITE, COL_BG);
     g.drawString(line1 ? line1 : "初始化失败", pins::LCD_WIDTH / 2, line2 ? 106 : 120);
     if (line2) {
         g.setTextColor(COL_MUTED, COL_BG);
@@ -166,80 +227,73 @@ void DisplayUI::showError(const char *line1, const char *line2) {
     }
 }
 
-void DisplayUI::addMessage(ChatRole role, const std::string &text) {
-    if (text.empty()) {
-        return;
+void DisplayUI::setFaceMode(FaceMode mode) {
+    if (faceMode_ != mode) {
+        faceMode_ = mode;
+        if (mode != FaceMode::NEUTRAL) {
+            targetLookX_ = 0;
+            targetLookY_ = 0;
+        }
     }
-    if (role == ChatRole::USER && liveUserBubble_ && !messages_.empty() &&
-        messages_.back().role == ChatRole::USER) {
-        messages_.back().text = text;
-        liveUserBubble_ = false;
-        renderChat();
-        return;
-    }
-    liveUserBubble_ = false;
-    streamingBubble_ = false;
+    faceVisible_ = true;
+}
+
+void DisplayUI::setStatus(const std::string &status) {
+    statusText_ = sanitizeForFont(status);
+    faceVisible_ = true;
+}
+
+void DisplayUI::setSubtitle(const std::string &rawText) {
+    const std::string clean = sanitizeForFont(rawText);
+    streaming_ = false;
     streamQueue_.clear();
-    messages_.push_back({role, text});
-    if (messages_.size() > maxMessages_) {
-        messages_.erase(messages_.begin());
-    }
-    renderChat();
+    subtitleText_ = clean;
+    hasSubtitle_ = !clean.empty();
+    faceVisible_ = true;
+    renderFrame();
 }
 
-void DisplayUI::setLiveUserMessage(const std::string &text) {
-    if (text.empty()) {
-        return;
+void DisplayUI::clearSubtitle() {
+    streaming_ = false;
+    streamQueue_.clear();
+    subtitleText_.clear();
+    hasSubtitle_ = false;
+    if (faceVisible_) {
+        renderFrame();
     }
-    if (liveUserBubble_ && !messages_.empty() && messages_.back().role == ChatRole::USER) {
-        if (messages_.back().text == text) {
-            return;
-        }
-        messages_.back().text = text;
-    } else {
-        streamingBubble_ = false;
-        streamQueue_.clear();
-        messages_.push_back({ChatRole::USER, text});
-        if (messages_.size() > maxMessages_) {
-            messages_.erase(messages_.begin());
-        }
-        liveUserBubble_ = true;
-    }
-    renderChat();
 }
 
-void DisplayUI::clearLiveUserMessage() {
-    if (liveUserBubble_ && !messages_.empty() && messages_.back().role == ChatRole::USER) {
-        messages_.pop_back();
-        renderChat();
-    }
-    liveUserBubble_ = false;
+void DisplayUI::startAssistantStream() {
+    streaming_ = true;
+    streamQueue_.clear();
+    subtitleText_.clear();
+    hasSubtitle_ = false;
+    faceVisible_ = true;
 }
 
-void DisplayUI::appendAssistantStream(const std::string &delta) {
+void DisplayUI::appendAssistantStream(const std::string &rawDelta) {
+    const std::string delta = sanitizeForFont(rawDelta);
     if (delta.empty()) {
         return;
     }
-    liveUserBubble_ = false;
-    if (!streamingBubble_) {
-        messages_.push_back({ChatRole::ASSISTANT, ""});
-        if (messages_.size() > maxMessages_) {
-            messages_.erase(messages_.begin());
-        }
-        streamingBubble_ = true;
+    if (!streaming_) {
+        streaming_ = true;
+        subtitleText_.clear();
+        streamQueue_.clear();
     }
     streamQueue_ += delta;
 }
 
 void DisplayUI::tickStream(uint32_t nowMs, uint32_t charDelayMs) {
-    if (!streamingBubble_ || streamQueue_.empty() || messages_.empty()) {
+    if (!streaming_ || streamQueue_.empty()) {
         return;
     }
 
     if (charDelayMs == 0) {
-        messages_.back().text += streamQueue_;
+        subtitleText_ += streamQueue_;
         streamQueue_.clear();
-        renderChat();
+        hasSubtitle_ = !subtitleText_.empty();
+        renderFrame();
         return;
     }
 
@@ -252,56 +306,80 @@ void DisplayUI::tickStream(uint32_t nowMs, uint32_t charDelayMs) {
     if (len > streamQueue_.size()) {
         len = streamQueue_.size();
     }
-    messages_.back().text.append(streamQueue_, 0, len);
+    subtitleText_.append(streamQueue_, 0, len);
     streamQueue_.erase(0, len);
-    renderChat();
+    hasSubtitle_ = !subtitleText_.empty();
+    renderFrame();
 }
 
 void DisplayUI::finishAssistantStream() {
-    if (streamingBubble_ && !streamQueue_.empty() && !messages_.empty()) {
-        messages_.back().text += streamQueue_;
+    if (streaming_ && !streamQueue_.empty()) {
+        subtitleText_ += streamQueue_;
         streamQueue_.clear();
-        renderChat();
+        hasSubtitle_ = !subtitleText_.empty();
+        renderFrame();
     }
-    streamingBubble_ = false;
+    streaming_ = false;
 }
 
-void DisplayUI::setStatus(const std::string &headerStatus, const std::string &footerHint) {
-    if (headerStatus_ == headerStatus && footerHint_ == footerHint && chatVisible_) {
-        return;
-    }
-    headerStatus_ = headerStatus;
-    footerHint_ = footerHint;
-    if (chatVisible_) {
-        renderChat();
-    }
+uint32_t DisplayUI::nextRandom() {
+    rngState_ = rngState_ * 1664525U + 1013904223U;
+    return rngState_;
 }
 
-void DisplayUI::setAudioLevel(float dbFs, bool active) {
-    if (!chatVisible_) {
+void DisplayUI::tickAnimation(uint32_t nowMs) {
+    if (!faceVisible_) {
         return;
     }
-
-    float norm = (dbFs + 62.0f) / 45.0f;
-    if (norm < 0.0f) norm = 0.0f;
-    if (norm > 1.0f) norm = 1.0f;
-
-    levelNorm_ = norm;
-    levelActive_ = active;
-
-    int width = static_cast<int>(norm * pins::LCD_WIDTH);
-    if (width == lastBarWidth_) {
+    if (nowMs - lastAnimMs_ < ANIM_PERIOD_MS) {
         return;
     }
-    lastBarWidth_ = width;
+    lastAnimMs_ = nowMs;
+    stepAnimation();
+    renderFrame();
+}
 
-    uint16_t barColor = active ? COL_TEXT : COL_MUTED;
-    if (width > 0) {
-        tft.fillRect(0, METER_Y, width, 3, barColor);
+void DisplayUI::stepAnimation() {
+    ++animTick_;
+
+    if (animTick_ >= nextBlinkTick_) {
+        blinkUntilTick_ = animTick_ + 3;
+        nextBlinkTick_ = animTick_ + 60 + (nextRandom() % 90);
     }
-    if (width < pins::LCD_WIDTH) {
-        tft.fillRect(width, METER_Y, pins::LCD_WIDTH - width, 3, COL_BG);
+    const bool blink = animTick_ < blinkUntilTick_;
+
+    if (animTick_ >= nextIdleTick_ && faceMode_ == FaceMode::NEUTRAL) {
+        targetLookX_ = static_cast<int>(nextRandom() % (MAX_LOOK_X * 2 + 1)) - MAX_LOOK_X;
+        targetLookY_ = static_cast<int>(nextRandom() % (MAX_LOOK_Y * 2 + 1)) - MAX_LOOK_Y;
+        nextIdleTick_ = animTick_ + 40 + (nextRandom() % 65);
     }
+
+    if (faceMode_ == FaceMode::LISTENING) {
+        targetLookX_ = 0;
+        targetLookY_ = ((animTick_ / 14) % 2 == 0) ? -3 : 1;
+    } else if (faceMode_ == FaceMode::THINKING) {
+        targetLookX_ = MAX_LOOK_X;
+        targetLookY_ = -MAX_LOOK_Y;
+    } else if (faceMode_ == FaceMode::ANGRY) {
+        targetLookX_ = 0;
+        targetLookY_ = 4;
+    } else if (faceMode_ == FaceMode::SPEAKING || faceMode_ == FaceMode::HAPPY) {
+        targetLookX_ = 0;
+        targetLookY_ = 0;
+    }
+
+    curLookX_ = easeStep(curLookX_, targetLookX_);
+    curLookY_ = easeStep(curLookY_, targetLookY_);
+
+    int targetH = EYE_H;
+    if (blink) {
+        targetH = 4;
+    } else if (faceMode_ == FaceMode::SLEEPY) {
+        targetH = 14;
+    } else if (faceMode_ == FaceMode::LISTENING) {
+        targetH = EYE_H + 8;
+    }
+    curEyeH_ = easeStep(curEyeH_, targetH);
 }
 
 std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWidthPx) {
@@ -315,17 +393,6 @@ std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWid
     size_t i = 0;
 
     while (i < text.size()) {
-        if (text[i] == '\r') {
-            ++i;
-            continue;
-        }
-        if (text[i] == '\n') {
-            lines.push_back(current);
-            current.clear();
-            ++i;
-            continue;
-        }
-
         size_t len = utf8CharLen(static_cast<unsigned char>(text[i]));
         if (i + len > text.size()) {
             len = text.size() - i;
@@ -348,99 +415,82 @@ std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWid
     return lines;
 }
 
-void DisplayUI::renderChat() {
-    chatVisible_ = true;
-    lastBarWidth_ = -1;
+void DisplayUI::renderFrame() {
+    faceVisible_ = true;
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
 
     g.fillScreen(COL_BG);
-    g.setFont(&fonts::efontCN_16);
-    g.setTextSize(1.0f);
 
-    // 1. WhatsApp-style chat area (drawn bottom-up so latest messages stay visible)
-    struct BubbleLayout {
-        ChatRole role;
-        std::vector<std::string> lines;
-        int w;
-        int h;
-    };
+    // 1. Animated Robot Eyes (inspired by FluxGarage RoboEyes / pocket_oled_display.cc)
+    const int pairW = EYE_W * 2 + EYE_GAP;
+    const int baseX = (pins::LCD_WIDTH - pairW) / 2;
+    const int baseY = (FACE_H - EYE_H) / 2 + 8;
+    const bool blink = animTick_ < blinkUntilTick_;
 
-    std::vector<BubbleLayout> layouts;
-    layouts.reserve(messages_.size());
-    int cursorY = CHAT_BOTTOM;
+    int animX = 0;
+    int animY = 0;
+    if (faceMode_ == FaceMode::SPEAKING) {
+        static constexpr int kSpeakWave[12] = {0, 1, 2, 3, 2, 1, 0, -1, -2, -3, -2, -1};
+        animY = kSpeakWave[animTick_ % 12];
+    } else if (faceMode_ == FaceMode::THINKING) {
+        static constexpr int kThinkWave[12] = {0, 1, 2, 2, 1, 0, -1, -2, -2, -1, 0, 0};
+        animX = kThinkWave[(animTick_ / 2) % 12];
+    }
 
-    for (int idx = static_cast<int>(messages_.size()) - 1; idx >= 0; --idx) {
-        const auto &msg = messages_[idx];
-        auto lines = wrapUtf8(msg.text, BUBBLE_MAX_W - BUBBLE_PAD_X * 2);
+    const int leftX = baseX + curLookX_ + animX;
+    const int rightX = leftX + EYE_W + EYE_GAP;
+    const int eyeY = baseY + (EYE_H - curEyeH_) / 2 + curLookY_ + animY;
+    const int radius = std::min(EYE_RADIUS, curEyeH_ / 2);
 
-        int maxLineW = 0;
-        for (const auto &line : lines) {
-            int lw = g.textWidth(line.c_str());
-            if (lw > maxLineW) maxLineW = lw;
-        }
+    g.fillRoundRect(leftX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);
+    g.fillRoundRect(rightX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);
 
-        int bw = maxLineW + BUBBLE_PAD_X * 2;
-        if (bw < 36) bw = 36;
-        if (bw > BUBBLE_MAX_W) bw = BUBBLE_MAX_W;
-        int bh = static_cast<int>(lines.size()) * LINE_H + BUBBLE_PAD_Y * 2;
-
-        int topY = cursorY - bh;
-        layouts.push_back({msg.role, std::move(lines), bw, bh});
-        cursorY = topY - BUBBLE_GAP;
-
-        if (cursorY < CHAT_TOP - bh) {
-            break;
+    // Upper slanted eyelids for Angry / Sad
+    if (!blink && (faceMode_ == FaceMode::ANGRY || faceMode_ == FaceMode::SAD)) {
+        const int drop = 24;
+        if (faceMode_ == FaceMode::ANGRY) {
+            g.fillTriangle(leftX - 2, eyeY - 2, leftX + EYE_W + 2, eyeY - 2,
+                           leftX + EYE_W + 2, eyeY + drop, COL_BG);
+            g.fillTriangle(rightX - 2, eyeY - 2, rightX + EYE_W + 2, eyeY - 2,
+                           rightX - 2, eyeY + drop, COL_BG);
+        } else {
+            g.fillTriangle(leftX - 2, eyeY - 2, leftX + EYE_W + 2, eyeY - 2,
+                           leftX - 2, eyeY + drop, COL_BG);
+            g.fillTriangle(rightX - 2, eyeY - 2, rightX + EYE_W + 2, eyeY - 2,
+                           rightX + EYE_W + 2, eyeY + drop, COL_BG);
         }
     }
 
-    int drawBottomY = CHAT_BOTTOM;
-    for (const auto &b : layouts) {
-        int topY = drawBottomY - b.h;
-        if (drawBottomY <= CHAT_TOP) {
-            break;
-        }
-
-        const bool isUser = (b.role == ChatRole::USER);
-        int x = isUser ? (pins::LCD_WIDTH - BUBBLE_MARGIN - b.w) : BUBBLE_MARGIN;
-        uint16_t fillCol = isUser ? COL_BUBBLE_USR : COL_BUBBLE_AI;
-        uint16_t edgeCol = isUser ? COL_BORDER_USR : COL_BORDER_AI;
-
-        g.fillRoundRect(x, topY, b.w, b.h, BUBBLE_RADIUS, fillCol);
-        g.drawRoundRect(x, topY, b.w, b.h, BUBBLE_RADIUS, edgeCol);
-
-        g.setTextColor(COL_TEXT, fillCol);
-        g.setTextDatum(top_left);
-        int ty = topY + BUBBLE_PAD_Y + 1;
-        for (const auto &line : b.lines) {
-            if (ty + LINE_H > CHAT_TOP && ty < CHAT_BOTTOM) {
-                g.drawString(line.c_str(), x + BUBBLE_PAD_X, ty);
-            }
-            ty += LINE_H;
-        }
-
-        drawBottomY = topY - BUBBLE_GAP;
+    // Lower rounded smiling covers for Happy / Speaking (crescent happy eyes)
+    if (!blink && (faceMode_ == FaceMode::HAPPY || faceMode_ == FaceMode::SPEAKING)) {
+        const int coverH = (curEyeH_ * 55) / 100;
+        const int coverY = eyeY + curEyeH_ - coverH / 2;
+        const int coverR = std::min(22, coverH / 2);
+        g.fillRoundRect(leftX - 4, coverY, EYE_W + 8, coverH, coverR, COL_BG);
+        g.fillRoundRect(rightX - 4, coverY, EYE_W + 8, coverH, coverR, COL_BG);
     }
 
-    // 2. Top header bar (clips any partially scrolled bubble above CHAT_TOP)
-    g.fillRect(0, 0, pins::LCD_WIDTH, HEADER_H, COL_BG);
-    g.drawFastHLine(0, HEADER_H - 1, pins::LCD_WIDTH, COL_DIVIDER);
-    g.setTextColor(COL_TEXT, COL_BG);
-    g.setTextDatum(middle_left);
-    g.drawString(assistantName_.c_str(), 10, HEADER_H / 2);
+    // 2. Bottom clean subtitle / status strip (pure black background, centered white text)
+    const std::string &displayStr = hasSubtitle_ ? subtitleText_ : statusText_;
+    if (!displayStr.empty()) {
+        g.setFont(&fonts::efontCN_16);
+        g.setTextSize(1.0f);
+        g.setTextColor(hasSubtitle_ ? COL_WHITE : COL_MUTED, COL_BG);
+        g.setTextDatum(top_center);
 
-    g.setTextColor(COL_MUTED, COL_BG);
-    g.setTextDatum(middle_right);
-    g.drawString(headerStatus_.c_str(), pins::LCD_WIDTH - 10, HEADER_H / 2);
+        auto lines = wrapUtf8(displayStr, SUBTITLE_MAX_W);
+        // Keep the latest 2 lines visible so long replies scroll smoothly while speaking
+        const size_t startLine = (lines.size() > 2) ? (lines.size() - 2) : 0;
+        const size_t shown = lines.size() - startLine;
+        const int startY = (shown == 1) ? (SUBTITLE_TOP + 12) : SUBTITLE_TOP;
 
-    // 3. Bottom input/status bar (monochrome, no blue border)
-    const int footerTop = pins::LCD_HEIGHT - FOOTER_H;
-    g.fillRect(0, footerTop, pins::LCD_WIDTH, FOOTER_H, COL_BG);
-    g.drawFastHLine(0, footerTop, pins::LCD_WIDTH, COL_DIVIDER);
-    g.setTextColor(COL_MUTED, COL_BG);
-    g.setTextDatum(middle_center);
-    g.drawString(footerHint_.c_str(), pins::LCD_WIDTH / 2, footerTop + (FOOTER_H - 3) / 2);
+        for (size_t i = 0; i < shown; ++i) {
+            g.drawString(lines[startLine + i].c_str(), pins::LCD_WIDTH / 2,
+                         startY + static_cast<int>(i) * SUBTITLE_LINE_H);
+        }
+    }
 
     if (spriteReady) {
         canvas.pushSprite(0, 0);

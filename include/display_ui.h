@@ -4,53 +4,65 @@
 #include <string>
 #include <vector>
 
-enum class ChatRole : uint8_t {
-    ASSISTANT,
-    USER,
-};
-
-struct ChatMessage {
-    ChatRole role;
-    std::string text;
+enum class FaceMode : uint8_t {
+    NEUTRAL,
+    LISTENING,
+    THINKING,
+    SPEAKING,
+    HAPPY,
+    SAD,
+    ANGRY,
+    SLEEPY,
 };
 
 class DisplayUI {
   public:
     void begin(uint8_t brightness, uint8_t rotation);
-    void setAssistantName(const std::string &name);
-    void setMaxMessages(size_t maxCount);
 
     void showBoot(const char *text = "加载中……");
     void showError(const char *line1, const char *line2 = nullptr);
 
-    void addMessage(ChatRole role, const std::string &text);
-    void setLiveUserMessage(const std::string &text);
-    void clearLiveUserMessage();
+    void setFaceMode(FaceMode mode);
+    FaceMode faceMode() const { return faceMode_; }
+    void setStatus(const std::string &status);
+    void setSubtitle(const std::string &text);
+    void clearSubtitle();
+
+    void startAssistantStream();
     void appendAssistantStream(const std::string &delta);
     void tickStream(uint32_t nowMs, uint32_t charDelayMs);
     void finishAssistantStream();
     bool hasPendingStream() const { return !streamQueue_.empty(); }
 
-    void setStatus(const std::string &headerStatus, const std::string &footerHint);
-    void setAudioLevel(float dbFs, bool active);
-    void renderChat();
+    void tickAnimation(uint32_t nowMs);
+    void renderFrame();
 
   private:
     std::vector<std::string> wrapUtf8(const std::string &text, int maxWidthPx);
+    uint32_t nextRandom();
+    void stepAnimation();
 
-    std::string assistantName_ = "小智";
-    std::string headerStatus_ = "待机";
-    std::string footerHint_;
-    std::vector<ChatMessage> messages_;
-    size_t maxMessages_ = 12;
+    FaceMode faceMode_ = FaceMode::NEUTRAL;
+    std::string statusText_ = "待机";
+    std::string subtitleText_;
+    bool hasSubtitle_ = false;
 
-    bool liveUserBubble_ = false;
-    bool streamingBubble_ = false;
+    bool streaming_ = false;
     std::string streamQueue_;
     uint32_t lastCharMs_ = 0;
 
-    float levelNorm_ = 0.0f;
-    bool levelActive_ = false;
-    int lastBarWidth_ = -1;
-    bool chatVisible_ = false;
+    // RoboEyes-inspired animation state (reference: pocket_oled_display.cc)
+    uint32_t lastAnimMs_ = 0;
+    uint32_t animTick_ = 0;
+    uint32_t rngState_ = 0x57414C4C;
+    uint32_t nextBlinkTick_ = 40;
+    uint32_t blinkUntilTick_ = 0;
+    uint32_t nextIdleTick_ = 25;
+    int curLookX_ = 0;
+    int curLookY_ = 0;
+    int targetLookX_ = 0;
+    int targetLookY_ = 0;
+    int curEyeH_ = 4;
+
+    bool faceVisible_ = false;
 };

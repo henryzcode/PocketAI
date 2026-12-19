@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README_zh.md)
 
-**PocketAI** is an open-source, pocket-sized AI voice assistant firmware built for **ESP32-S3-N16R8**. It combines offline neural-network wake-word detection (ESP-SR WakeNet9 + Chinese MultiNet7 + VadNet1), real-time speech transcription while speaking, streaming OpenAI-compatible LLM replies, and a flicker-free monochrome WhatsApp-style chat interface on a 1.54" ST7789 IPS display.
+**PocketAI** is an open-source, pocket-sized AI voice assistant firmware built for **ESP32-S3-N16R8**. It combines offline neural-network wake-word detection (ESP-SR WakeNet9 + Chinese MultiNet7 + VadNet1), noise-resilient real-time speech transcription (Live STT), streaming OpenAI-compatible LLM dialogue, **offline local Chinese TTS** (`esp_tts` Xiaole) & cloud TTS over a MAX98357A I2S amplifier with instant **Barge-In** interruption, and an expressive 20 fps **RoboEyes animated face UI** on a 1.54" ST7789 IPS display.
 
 ---
 
@@ -10,14 +10,18 @@
 
 - **Offline Multi-Wake-Word Detection (ESP-SR 2.6.2)**
   - Runs dual **WakeNet9** models (`你好小智` & `Hi, ESP`) alongside quantized Chinese **MultiNet7** (`小智小智` / `你好小智`) and **VadNet1** completely offline on the ESP32-S3.
-  - Pre-packaged `models/srmodels.bin` flashes automatically to the `0xC10000` `model` partition—no ESP-IDF menuconfig required.
-- **Natural Conversation Flow**
-  - **Wake-word tail guard** (`wake_guard_ms`) prevents premature triggering immediately after waking.
-  - **Pause-tolerant VAD** (`VadNet1` with configurable energy floor and silence timeout) lets you pause naturally mid-sentence without getting cut off.
-  - **Live STT while speaking**: streams periodic 8 kHz WAV snapshots to an OpenAI Whisper-compatible endpoint (e.g., Groq `whisper-large-v3-turbo`) so your message appears and updates live in the right-hand chat bubble as you talk.
-  - **Token-by-token streaming LLM**: parses HTTP/1.1 chunked SSE (`stream: true`) and renders replies character-by-character with smooth UTF-8 wrapping (supports Gemini, Groq, OpenAI, DeepSeek, Qwen, or any OpenAI-compatible API, plus optional 1-step Gemini direct-audio mode).
-- **Minimalist Monochrome Chat UI**
-  - Pure black background, crisp white `efontCN_16` Chinese/ASCII text, left/right WhatsApp-style rounded bubbles, automatic scrolling, and PSRAM double-buffered `LGFX_Sprite` rendering for zero flicker.
+  - Pre-packaged `models/srmodels.bin` flashes to the `0xC10000` `model` partition—no ESP-IDF menuconfig required.
+- **Noise-Resilient Voice Input & Live STT**
+  - **80 Hz high-pass filter** + single-stage **ESP-SR WebRTC NS** + adaptive ambient noise floor tracking (`snr_margin_db`, `speech_drop_db`) reject background room noise while staying responsive to soft speech.
+  - **Pause-tolerant VAD** (`VadNet1`) and de-glitched speech continuation let you speak naturally without getting cut off or stuck in listening mode.
+  - **Live STT while speaking**: uploads peak-normalized 16 kHz WAV snapshots to an OpenAI Whisper-compatible endpoint (e.g., Groq `whisper-large-v3-turbo`) so your spoken words appear live in the bottom subtitle strip.
+- **Offline Local TTS + Cloud TTS & Instant Barge-In**
+  - **Local Offline ESP-TTS (`tts.provider: "local"`, default)**: runs Espressif's on-device Chinese TTS engine (`esp_tts_chinese` + `models/esp_tts_voice_data_xiaole.dat` memory-mapped from `0x610000`) at 16 kHz with ~50 ms startup latency, zero API quota usage, and continuous zero-pause playback.
+  - **Cloud TTS (`"cloud"` / `"auto"`)**: supports native Gemini TTS (`gemini-2.5-flash-preview-tts`) and any OpenAI-compatible `/v1/audio/speech` PCM/WAV endpoint with full PSRAM buffering for stutter-free playback.
+  - **Synchronized Subtitle & Voice + `< 25 ms` Barge-In**: text reveals smoothly in sync with spoken audio, and saying the wake word mid-reply immediately stops playback and starts listening again.
+- **Expressive Monochrome RoboEyes UI**
+  - Pure black OLED-style palette on ST7789 (240×240) rendered via OPI PSRAM double-buffered `LGFX_Sprite` at 20 fps for zero flicker.
+  - 8 animated eye states (`NEUTRAL`, `LISTENING`, `THINKING`, `SPEAKING`, `HAPPY`, `SAD`, `ANGRY`, `SLEEPY`) with smooth eased saccades, natural random blinking, and a clean 2-line centered UTF-8 subtitle/status strip (`efontCN_16` with missing-glyph sanitization).
 - **Clean Configuration & Secret Separation**
   - All tunable parameters live in [`settings.json`](settings.json) and are validated and embedded automatically at build time.
   - Wi-Fi credentials and API keys live in a gitignored `.env` file (template in [`.env.example`](.env.example)).
@@ -28,16 +32,18 @@
 
 ```mermaid
 flowchart LR
-    MIC["INMP441 I2S Mic\n16 kHz / 32-bit Mono"] --> AI["AudioInput\nDC Block + Gain Shift\n(Core 0)"]
+    MIC["INMP441 I2S Mic\n16 kHz / 32-bit Mono"] --> AI["AudioInput\n80 Hz HPF + Gain Shift\n(Core 0)"]
     AI --> AFE["ESP-SR AFE\nWebRTC NS + VadNet1\nWakeNet9 (x2)"]
     AFE --> DET["WakeEngine Detect\nChinese MultiNet7\n(Core 1)"]
-    DET -->|Wake Event| FSM["Main Loop FSM\nIDLE / LISTENING / PROCESSING"]
-    DET -->|Denoised 16 kHz PCM + VAD| VC["VoiceChat\nPSRAM Ring + Pre-roll"]
-    VC -->|8 kHz WAV Snapshots| STT["Cloud STT\nWhisper-Compatible"]
-    STT -->|Live Draft & Final Text| FSM
+    DET -->|Wake / Barge-In| FSM["Main Loop FSM\nIDLE / LISTENING / PROCESSING\n(Core 1)"]
+    DET -->|Denoised 16 kHz PCM + VAD| VC["VoiceChat\nAdaptive VAD + PSRAM Buffer\n(Core 0 Worker)"]
+    VC -->|16 kHz WAV| STT["Cloud STT\nWhisper-Compatible"]
     VC -->|SSE Stream| LLM["Cloud LLM\nOpenAI-Compatible"]
-    LLM -->|Token Deltas| FSM
-    FSM --> UI["DisplayUI\nPSRAM LGFX_Sprite\nST7789 240x240 SPI"]
+    VC --> TTS["TtsEngine\nLocal ESP-TTS (Xiaole)\nor Cloud TTS"]
+    TTS -->|I2S TX| AMP["MAX98357A Amp\n3 W Speaker"]
+    TTS -->|Synced Text Deltas| FSM
+    STT -->|Live Draft & Final Text| FSM
+    FSM --> UI["DisplayUI\n20 fps RoboEyes + Subtitles\nPSRAM LGFX_Sprite ST7789"]
 ```
 
 ---
@@ -51,7 +57,7 @@ flowchart LR
 | MCU | ESP32-S3-N16R8-CAM (16 MB QIO Flash, 8 MB OPI PSRAM) | Active |
 | Display | 1.54" ST7789 IPS LCD (240×240, SPI) | Active |
 | Microphone | INMP441 Omnidirectional I2S MEMS Microphone | Active |
-| Amplifier | MAX98357A I2S Digital Amplifier (3 W) | Reserved (Phase 3 TTS) |
+| Amplifier | MAX98357A I2S Digital Amplifier (3 W) + Speaker | Active |
 
 ### Verified GPIO Pinout
 
@@ -81,14 +87,15 @@ All hardware pins are locked in [`include/pins.h`](include/pins.h).
 | `SCK` | `GPIO 16` | Bit clock (BCLK) |
 | `SD` | `GPIO 7` | Serial data out → ESP32 DIN |
 
-#### MAX98357A Amplifier (Reserved for TTS)
+#### MAX98357A Amplifier (`I2S_NUM_1` TX, `<driver/i2s_std.h>`)
 
 | MAX98357A Pin | ESP32-S3 GPIO | Notes |
 | --- | --- | --- |
-| `VIN` | `5V` | Power input |
-| `LRC` | `GPIO 4` | Reserved |
-| `BCLK` | `GPIO 5` | Reserved |
-| `DIN` | `GPIO 6` | Reserved |
+| `VIN` | `5V` | 5 V power input |
+| `GND` | `GND` | Common ground |
+| `LRC` | `GPIO 4` | Left/Right word clock |
+| `BCLK` | `GPIO 5` | Bit clock |
+| `DIN` | `GPIO 6` | I2S audio data input |
 
 ---
 
@@ -96,28 +103,33 @@ All hardware pins are locked in [`include/pins.h`](include/pins.h).
 
 ```text
 PocketAI/
-├── platformio.ini             # ESP32-S3 QIO/OPI PSRAM, esp_sr_16.csv & SR model image config
-├── settings.json              # All runtime-tunable audio, VAD, wake, chat, UI & network settings
-├── .env.example               # Template for Wi-Fi credentials and STT/LLM API keys
+├── platformio.ini                       # ESP32-S3 QIO/OPI PSRAM, esp_sr_16.csv & SR model config
+├── settings.json                        # All runtime-tunable audio, VAD, wake, TTS, chat & UI settings
+├── .env.example                         # Template for Wi-Fi credentials and STT/LLM/TTS API keys
 ├── models/
-│   └── srmodels.bin           # Pre-packed WakeNet9 (x2) + VadNet1 + Chinese MultiNet7 + FST
+│   ├── srmodels.bin                     # Pre-packed WakeNet9 (x2) + VadNet1 + MultiNet7 + FST (0xC10000)
+│   └── esp_tts_voice_data_xiaole.dat    # Official Espressif offline Chinese TTS voice data (0x610000)
 ├── scripts/
-│   ├── prebuild_config.py     # PlatformIO pre-build hook: embeds settings.json & parses .env
-│   └── pack_sr_models.py      # Fetches official Espressif ESP-SR models and builds srmodels.bin
+│   ├── prebuild_config.py               # PlatformIO pre-build hook: embeds settings.json & parses .env
+│   └── pack_sr_models.py                # Fetches official Espressif ESP-SR models and builds srmodels.bin
 ├── include/
-│   ├── pins.h                 # Fixed hardware GPIO pin definitions
-│   ├── app_settings.h         # Parsed settings.json schema
-│   ├── audio_input.h          # INMP441 I2S driver interface
-│   ├── wake_engine.h          # Dual WakeNet9 + MultiNet7 + VadNet1 engine
-│   ├── voice_chat.h           # VAD recorder, Live STT, and SSE streaming LLM client
-│   └── display_ui.h           # Monochrome WhatsApp-style LovyanGFX UI
+│   ├── pins.h                           # Fixed hardware GPIO pin definitions
+│   ├── app_settings.h                   # Parsed settings.json schema
+│   ├── audio_input.h                    # INMP441 I2S RX driver interface
+│   ├── audio_output.h                   # MAX98357A I2S TX driver interface (volume, wake chime, barge-in)
+│   ├── wake_engine.h                    # Dual WakeNet9 + MultiNet7 + VadNet1 engine
+│   ├── tts_engine.h                     # Offline ESP-TTS + Cloud TTS engine with synced text callback
+│   ├── voice_chat.h                     # Adaptive VAD recorder, Live STT & streaming LLM client
+│   └── display_ui.h                     # Monochrome RoboEyes animated face + subtitle UI
 └── src/
-    ├── main.cpp               # Non-blocking application state machine
-    ├── app_settings.cpp       # cJSON parser for embedded settings.json
-    ├── audio_input.cpp        # I2S standard-mode RX + DC blocker + gain shift
-    ├── wake_engine.cpp        # FreeRTOS dual-core AFE feed/detect tasks
-    ├── voice_chat.cpp         # PSRAM audio buffer, 8 kHz WAV encoder, HTTP/SSE client
-    └── display_ui.cpp         # PSRAM LGFX_Sprite chat renderer with UTF-8 wrapping & typewriter
+    ├── main.cpp                         # Non-blocking state machine with barge-in & face expression sync
+    ├── app_settings.cpp                 # cJSON parser for embedded settings.json
+    ├── audio_input.cpp                  # I2S RX + 80 Hz HPF + gain shift
+    ├── audio_output.cpp                 # I2S TX DMA playback with dynamic sample rate & instant stop
+    ├── wake_engine.cpp                  # FreeRTOS dual-core AFE feed/detect tasks
+    ├── tts_engine.cpp                   # Memory-mapped Xiaole offline TTS + Gemini/OpenAI cloud TTS
+    ├── voice_chat.cpp                   # Persistent Core 0 worker, PSRAM audio buffer, WAV & HTTP/SSE client
+    └── display_ui.cpp                   # 20 fps PSRAM LGFX_Sprite RoboEyes renderer & UTF-8 subtitle wrap
 ```
 
 ---
@@ -139,7 +151,7 @@ Copy `.env.example` to `.env` and fill in your credentials (`.env` is gitignored
 cp .env.example .env
 ```
 
-Example using **Groq** (Whisper STT) + **Google Gemini** (OpenAI-compatible LLM):
+Example using **Groq** (Whisper STT) + **Google Gemini** (OpenAI-compatible LLM) + built-in **Local Offline TTS**:
 
 ```env
 WIFI_SSID=Your_2.4G_WiFi
@@ -154,19 +166,24 @@ LLM_API_KEY=AIza_your_gemini_key
 LLM_MODEL=gemini-2.5-flash
 ```
 
-> Any OpenAI-compatible `/v1/audio/transcriptions` and `/v1/chat/completions` endpoints work (OpenAI, Groq, Gemini, SiliconFlow, DeepSeek, Qwen, etc.).
+> Any OpenAI-compatible `/v1/audio/transcriptions`, `/v1/chat/completions`, and optional `/v1/audio/speech` endpoints work (Groq, Gemini, OpenAI, SiliconFlow, DeepSeek, Qwen, etc.).
 
 ### 3. Build, Flash & Monitor
 
+First-time setup flashes both the firmware/SR models and the offline Chinese TTS voice dataset (`0x610000`):
+
 ```bash
-pio run -t upload && pio device monitor
+# 1. Build and flash firmware + bootloader + partition table + models/srmodels.bin (0xC10000)
+pio run -t upload
+
+# 2. Flash offline Chinese TTS voice data to the spiffs partition (0x610000, one-time)
+esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash 0x610000 models/esp_tts_voice_data_xiaole.dat
+
+# 3. Open serial monitor
+pio device monitor
 ```
 
-PlatformIO automatically:
-1. Validates `settings.json` and parses `.env` via `scripts/prebuild_config.py`.
-2. Flashes `bootloader.bin`, `esp_sr_16.csv` partition table, `firmware.bin` (`0x10000`), and `models/srmodels.bin` (`0xC10000`).
-
-> **Tip:** After the first full upload, if you only edit code, `.env`, or `settings.json` (without changing `models/srmodels.bin`), `pio run -t upload` works directly—or you can flash only `firmware.bin` to `0x10000` with `esptool` for faster iterations.
+> **Tip:** Once `0x610000` (TTS voice data) and `0xC10000` (SR models) are flashed, iterating on code, `.env`, or `settings.json` only requires flashing `.pio/build/esp32-s3-devkitc-1/firmware.bin` to `0x10000`.
 
 ---
 
@@ -177,19 +194,19 @@ Every tunable parameter is centralized in [`settings.json`](settings.json). Edit
 | Section | Key | Default | Description |
 | --- | --- | --- | --- |
 | `lcd` | `brightness` / `rotation` | `200` / `0` | Backlight PWM (0–255) and display orientation |
-| `audio` | `sample_rate` / `upload_sample_rate` | `16000` / `8000` | Mic capture rate and uploaded WAV rate (8 kHz halves upload size) |
-| `audio` | `mic_gain_shift` | `14` | Right-shift for INMP441 32→16-bit conversion (`16`=0 dB, `15`=+6 dB, `14`=+12 dB) |
-| `wake` | `wakenet_threshold` | `0.0` | WakeNet9 threshold (`0.0` = model default, or `0.40`–`0.99`) |
-| `wake` | `custom_wake_threshold` | `0.2` | MultiNet7 threshold for Chinese pinyin wake phrases (`0.15`–`0.50`) |
+| `audio` | `sample_rate` / `upload_sample_rate` | `16000` / `16000` | Mic capture rate and uploaded WAV sample rate |
+| `audio` | `mic_gain_shift` / `hpf_enabled` | `14` / `true` | INMP441 32→16-bit right shift (`14`=+12 dB) and 80 Hz high-pass filter |
+| `wake` | `wakenet_threshold` / `custom_wake_threshold` | `0.0` / `0.2` | WakeNet9 threshold (`0.0`=native) & MultiNet7 pinyin sensitivity |
 | `wake` | `phrases` | `小智小智`, `你好小智` | Custom Chinese pinyin wake commands loaded into `mn7_cn` |
-| `vad` | `mode` / `min_noise_ms` | `3` / `600` | VadNet1 aggressiveness (`0`–`4`) and silence debounce |
-| `vad` | `energy_threshold_db` | `-42.0` | Minimum speech energy floor in dBFS to reject background noise |
-| `vad` | `wake_guard_ms` / `min_speech_ms` | `450` / `280` | Post-wake cooldown and minimum continuous speech before recording locks |
-| `vad` | `silence_timeout_ms` / `max_record_ms` | `1500` / `12000` | Pause tolerance before finalizing utterance, and max turn length |
-| `chat` | `live_stt_enabled` / `live_stt_interval_ms` | `true` / `1200` | Enable real-time draft transcription bubble while speaking |
-| `chat` | `direct_audio` | `false` | `true` sends WAV directly to multimodal Gemini (skips separate STT call) |
-| `chat` | `llm_stream` / `llm_disable_thinking` | `true` / `true` | Enable SSE token streaming and disable Gemini hidden thinking latency |
-| `ui` | `boot_text` / `stream_char_delay_ms` | `加载中……` / `35` | Boot splash text and typewriter interval per UTF-8 character (`0` = instant) |
+| `vad` | `mode` / `min_noise_ms` | `3` / `200` | VadNet1 aggressiveness (`0`–`4`) and silence debounce |
+| `vad` | `energy_threshold_db` / `snr_margin_db` / `speech_drop_db` | `-48.0` / `5.5` / `18.0` | Adaptive noise floor gate and speech-end peak drop threshold |
+| `vad` | `silence_timeout_ms` / `max_record_ms` | `850` / `12000` | Pause tolerance before finalizing utterance, and max turn length |
+| `tts` | `enabled` / `provider` | `true` / `"local"` | Enable TTS; `"local"` (offline Xiaole), `"cloud"`, or `"auto"` |
+| `tts` | `local_partition` / `local_speed` | `"spiffs"` / `3` | Partition holding `esp_tts_voice_data_xiaole.dat` and speech rate (`0`–`5`) |
+| `tts` | `volume` / `wake_chime` / `speak_greeting` | `70` / `true` / `true` | Output volume (`0`–`100`), wake chime tone, and boot greeting playback |
+| `chat` | `live_stt_enabled` / `live_stt_interval_ms` | `true` / `1600` | Enable real-time draft subtitle transcription while speaking |
+| `chat` | `direct_audio` / `llm_stream` | `false` / `true` | Optional 1-step Gemini audio input; SSE token streaming |
+| `ui` | `boot_text` / `stream_char_delay_ms` | `加载中……` / `20` | Boot splash text and subtitle reveal pace when TTS is off |
 
 ---
 
@@ -210,6 +227,6 @@ The script fetches the official weights from `espressif/esp-sr`, bundles `vadnet
 ## Roadmap
 
 - [x] **Phase 1 — Hardware Bring-up & Offline Wake**: ST7789 + INMP441 (`driver/i2s_std.h`) + ESP-SR WakeNet9/MultiNet7/VadNet1
-- [x] **Phase 2 — Voice Chat & Minimalist UI**: Live STT draft bubbles, SSE streaming LLM, `settings.json` + `.env` workflow
-- [ ] **Phase 3 — Voice Output (TTS)**: Wire MAX98357A (`GPIO 4/5/6`) and stream cloud TTS playback
+- [x] **Phase 2 — Voice Chat & Anti-Noise VAD**: Adaptive noise floor, Live STT, SSE streaming LLM, `settings.json` + `.env` workflow
+- [x] **Phase 3 — Offline/Cloud TTS & RoboEyes UI**: MAX98357A (`GPIO 4/5/6`), on-device Chinese ESP-TTS + cloud fallback, instant Barge-In, and 20 fps RoboEyes animated face UI
 - [ ] **Phase 4 — Phone Control**: BLE HID / Tasker & MacroDroid triggers for hands-free phone automation

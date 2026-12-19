@@ -1,0 +1,1028 @@
+#include "tts_engine.h"
+#include "secrets_gen.h"
+#include <Arduino.h>
+#include <HTTPClient.h>
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <WiFiClientSecure.h>
+#include <cJSON.h>
+#include <esp_heap_caps.h>
+#include <esp_tts_voice_template.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+
+namespace {
+
+constexpr size_t MAX_TTS_SAMPLES  = 24000 * 45;
+constexpr size_t IO_CHUNK_BYTES   = 4096;
+constexpr size_t LOCAL_VOICE_MAP  = 0x2E0000;  // ~2.94 MB covers xiaole.dat (2,938,039 B)
+
+bool isNonEmpty(const char *s) {
+    return s != nullptr && s[0] != '\0';
+}
+
+bool isHttps(const char *url) {
+    return url != nullptr && strncmp(url, "https://", 8) == 0;
+}
+
+bool strContains(const char *haystack, const char *needle) {
+    return haystack != nullptr && needle != nullptr && strstr(haystack, needle) != nullptr;
+}
+
+int8_t b64DecodeChar(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return static_cast<int8_t>(c - 'A');
+    if (c >= 'a' && c <= 'z') return static_cast<int8_t>(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return static_cast<int8_t>(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    if (c == '=') return -2;
+    return -1;
+}
+
+class PsramPcmBuffer {
+  public:
+    explicit PsramPcmBuffer(size_t initialSamples = 24000 * 10) {
+        cap_ = initialSamples;
+        buf_ = static_cast<int16_t *>(
+            heap_caps_malloc(cap_ * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (buf_ == nullptr) {
+            cap_ = 0;
+        }
+    }
+
+    ~PsramPcmBuffer() {
+        if (buf_ != nullptr) {
+            heap_caps_free(buf_);
+            buf_ = nullptr;
+        }
+    }
+
+    bool ready() const { return buf_ != nullptr; }
+    const int16_t *data() const { return buf_; }
+    size_t samples() const { return count_; }
+    void clear() {
+        count_ = 0;
+        hasLo_ = false;
+    }
+
+    void pushSamples(const int16_t *pcm, size_t n) {
+        if (buf_ == nullptr || pcm == nullptr || n == 0) {
+            return;
+        }
+        while (count_ + n > cap_) {
+            if (!grow()) {
+                n = (cap_ > count_) ? (cap_ - count_) : 0;
+                break;
+            }
+        }
+        if (n > 0) {
+            memcpy(buf_ + count_, pcm, n * sizeof(int16_t));
+            count_ += n;
+        }
+    }
+
+    void pushBytes(const uint8_t *data, size_t len) {
+        if (buf_ == nullptr || len == 0) {
+            return;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (!hasLo_) {
+                loByte_ = data[i];
+                hasLo_ = true;
+            } else {
+                uint16_t u = static_cast<uint16_t>(loByte_) | (static_cast<uint16_t>(data[i]) << 8);
+                hasLo_ = false;
+                if (count_ >= cap_) {
+                    if (!grow()) {
+                        return;
+                    }
+                }
+                buf_[count_++] = static_cast<int16_t>(u);
+            }
+        }
+    }
+
+  private:
+    bool grow() {
+        if (cap_ >= MAX_TTS_SAMPLES) {
+            return false;
+        }
+        size_t nextCap = cap_ + 24000 * 6;
+        if (nextCap > MAX_TTS_SAMPLES) {
+            nextCap = MAX_TTS_SAMPLES;
+        }
+        int16_t *nextBuf = static_cast<int16_t *>(
+            heap_caps_realloc(buf_, nextCap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (nextBuf == nullptr) {
+            return false;
+        }
+        buf_ = nextBuf;
+        cap_ = nextCap;
+        return true;
+    }
+
+    int16_t *buf_ = nullptr;
+    size_t cap_ = 0;
+    size_t count_ = 0;
+    uint8_t loByte_ = 0;
+    bool hasLo_ = false;
+};
+
+template <typename ByteCallback>
+bool readHttpBodyStream(NetworkClient &stream, bool isChunked, int contentLen,
+                        uint32_t timeoutMs, volatile bool &stopFlag, ByteCallback onBytes) {
+    uint8_t *ioBuf = static_cast<uint8_t *>(
+        heap_caps_malloc(IO_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (ioBuf == nullptr) {
+        return false;
+    }
+
+    const uint32_t deadline = millis() + timeoutMs;
+
+    if (!isChunked) {
+        int remaining = contentLen;
+        while (millis() < deadline && (remaining != 0) && !stopFlag) {
+            int avail = stream.available();
+            if (avail > 0) {
+                size_t toRead = static_cast<size_t>(avail);
+                if (toRead > IO_CHUNK_BYTES) toRead = IO_CHUNK_BYTES;
+                if (remaining > 0 && static_cast<int>(toRead) > remaining) {
+                    toRead = static_cast<size_t>(remaining);
+                }
+                int n = stream.read(ioBuf, toRead);
+                if (n > 0) {
+                    onBytes(ioBuf, static_cast<size_t>(n));
+                    if (remaining > 0) remaining -= n;
+                }
+            } else {
+                if (!stream.connected()) {
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+        }
+        heap_caps_free(ioBuf);
+        return !stopFlag;
+    }
+
+    while (millis() < deadline && !stopFlag) {
+        std::string sizeLine;
+        while (millis() < deadline && !stopFlag) {
+            if (stream.available() > 0) {
+                int ch = stream.read();
+                if (ch < 0) continue;
+                if (ch == '\n') break;
+                if (ch != '\r') sizeLine.push_back(static_cast<char>(ch));
+            } else {
+                if (!stream.connected()) {
+                    heap_caps_free(ioBuf);
+                    return !stopFlag;
+                }
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+        }
+        if (stopFlag) break;
+
+        size_t start = 0;
+        while (start < sizeLine.size() && (sizeLine[start] == ' ' || sizeLine[start] == '\t')) ++start;
+        sizeLine = sizeLine.substr(start);
+        if (sizeLine.empty()) continue;
+
+        size_t semi = sizeLine.find(';');
+        if (semi != std::string::npos) sizeLine.resize(semi);
+        size_t chunkLen = strtoul(sizeLine.c_str(), nullptr, 16);
+        if (chunkLen == 0) {
+            heap_caps_free(ioBuf);
+            return !stopFlag;
+        }
+
+        size_t remaining = chunkLen;
+        while (remaining > 0 && millis() < deadline && !stopFlag) {
+            int avail = stream.available();
+            if (avail > 0) {
+                size_t toRead = remaining < IO_CHUNK_BYTES ? remaining : IO_CHUNK_BYTES;
+                if (static_cast<size_t>(avail) < toRead) toRead = static_cast<size_t>(avail);
+                int n = stream.read(ioBuf, toRead);
+                if (n > 0) {
+                    remaining -= static_cast<size_t>(n);
+                    onBytes(ioBuf, static_cast<size_t>(n));
+                }
+            } else {
+                if (!stream.connected()) {
+                    heap_caps_free(ioBuf);
+                    return !stopFlag;
+                }
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+        }
+
+        uint8_t crlf = 0;
+        while (crlf < 2 && millis() < deadline && !stopFlag) {
+            if (stream.available() > 0) {
+                int ch = stream.read();
+                if (ch == '\n') break;
+                ++crlf;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+        }
+    }
+
+    heap_caps_free(ioBuf);
+    return !stopFlag;
+}
+
+class GeminiAudioJsonParser {
+  public:
+    GeminiAudioJsonParser(PsramPcmBuffer &pcm, uint32_t defaultRate)
+        : pcm_(pcm), sampleRate_(defaultRate) {}
+
+    void feed(const uint8_t *data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            processChar(static_cast<char>(data[i]));
+        }
+    }
+
+    void finish() {
+        flushB64();
+    }
+
+    uint32_t sampleRate() const { return sampleRate_; }
+
+  private:
+    enum class State : uint8_t {
+        SCAN,
+        WAIT_MIME_COLON,
+        WAIT_MIME_QUOTE,
+        IN_MIME,
+        WAIT_DATA_COLON,
+        WAIT_DATA_QUOTE,
+        IN_DATA,
+    };
+
+    void flushB64() {
+        if (b64Len_ < 2) {
+            b64Len_ = 0;
+            return;
+        }
+        uint8_t out3[3];
+        int8_t v0 = b64Quad_[0];
+        int8_t v1 = b64Quad_[1];
+        int8_t v2 = (b64Len_ > 2) ? b64Quad_[2] : -2;
+        int8_t v3 = (b64Len_ > 3) ? b64Quad_[3] : -2;
+        if (v0 >= 0 && v1 >= 0) {
+            out3[0] = static_cast<uint8_t>((v0 << 2) | (v1 >> 4));
+            size_t outN = 1;
+            if (v2 >= 0) {
+                out3[1] = static_cast<uint8_t>(((v1 & 0x0F) << 4) | (v2 >> 2));
+                outN = 2;
+                if (v3 >= 0) {
+                    out3[2] = static_cast<uint8_t>(((v2 & 0x03) << 6) | v3);
+                    outN = 3;
+                }
+            }
+            pcm_.pushBytes(out3, outN);
+        }
+        b64Len_ = 0;
+    }
+
+    void parseMimeRate() {
+        const size_t pos = mimeBuf_.find("rate=");
+        if (pos != std::string::npos) {
+            uint32_t rate = static_cast<uint32_t>(strtoul(mimeBuf_.c_str() + pos + 5, nullptr, 10));
+            if (rate >= 8000 && rate <= 48000) {
+                sampleRate_ = rate;
+            }
+        }
+    }
+
+    void processChar(char c) {
+        switch (state_) {
+            case State::SCAN:
+                recent_.push_back(c);
+                if (recent_.size() > 16) {
+                    recent_.erase(0, recent_.size() - 16);
+                }
+                if (recent_.size() >= 10 && recent_.compare(recent_.size() - 10, 10, "\"mimeType\"") == 0) {
+                    mimeBuf_.clear();
+                    state_ = State::WAIT_MIME_COLON;
+                } else if (recent_.size() >= 6 && recent_.compare(recent_.size() - 6, 6, "\"data\"") == 0) {
+                    b64Len_ = 0;
+                    state_ = State::WAIT_DATA_COLON;
+                }
+                break;
+
+            case State::WAIT_MIME_COLON:
+                if (c == ':') state_ = State::WAIT_MIME_QUOTE;
+                else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') state_ = State::SCAN;
+                break;
+
+            case State::WAIT_MIME_QUOTE:
+                if (c == '"') state_ = State::IN_MIME;
+                else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') state_ = State::SCAN;
+                break;
+
+            case State::IN_MIME:
+                if (c == '"') {
+                    parseMimeRate();
+                    state_ = State::SCAN;
+                    recent_.clear();
+                } else if (mimeBuf_.size() < 64) {
+                    mimeBuf_.push_back(c);
+                }
+                break;
+
+            case State::WAIT_DATA_COLON:
+                if (c == ':') state_ = State::WAIT_DATA_QUOTE;
+                else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') state_ = State::SCAN;
+                break;
+
+            case State::WAIT_DATA_QUOTE:
+                if (c == '"') state_ = State::IN_DATA;
+                else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') state_ = State::SCAN;
+                break;
+
+            case State::IN_DATA:
+                if (c == '"') {
+                    flushB64();
+                    state_ = State::SCAN;
+                    recent_.clear();
+                    break;
+                }
+                int8_t v = b64DecodeChar(static_cast<unsigned char>(c));
+                if (v == -1) {
+                    break;
+                }
+                b64Quad_[b64Len_++] = v;
+                if (b64Len_ == 4) {
+                    flushB64();
+                }
+                break;
+        }
+    }
+
+    PsramPcmBuffer &pcm_;
+    uint32_t sampleRate_ = 24000;
+    State state_ = State::SCAN;
+    std::string recent_;
+    std::string mimeBuf_;
+    int8_t b64Quad_[4] = {0};
+    uint8_t b64Len_ = 0;
+};
+
+void replaceAll(std::string &s, const char *from, const char *to) {
+    const size_t flen = strlen(from);
+    const size_t tlen = strlen(to);
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, flen, to);
+        pos += tlen;
+    }
+}
+
+size_t utf8CharLen(unsigned char c) {
+    if ((c & 0x80) == 0x00) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+// Emits UTF-8 characters slightly ahead of I2S playback so text smoothly leads the voice
+class SyncTextEmitter {
+  public:
+    SyncTextEmitter(const std::string &text, uint32_t sampleRate,
+                    TtsTextDeltaCallback cb, void *ctx)
+        : text_(text), cb_(cb), ctx_(ctx), sampleRate_(sampleRate > 0 ? sampleRate : 16000) {
+        size_t pos = 0;
+        while (pos < text_.size()) {
+            size_t len = utf8CharLen(static_cast<unsigned char>(text_[pos]));
+            if (pos + len > text_.size()) len = text_.size() - pos;
+            pos += len;
+            charEnds_.push_back(pos);
+        }
+    }
+
+    static void onProgress(size_t playedSamples, size_t totalSamples, void *ctx) {
+        static_cast<SyncTextEmitter *>(ctx)->updateByRatio(playedSamples, totalSamples);
+    }
+
+    // For known-length cloud buffers: reveal text at ~1.8x voice speed
+    void updateByRatio(size_t playedSamples, size_t totalSamples) {
+        if (cb_ == nullptr || charEnds_.empty() || totalSamples == 0) {
+            return;
+        }
+        size_t target = 1 + (playedSamples * charEnds_.size() * 18) / (totalSamples * 10);
+        if (target > charEnds_.size()) {
+            target = charEnds_.size();
+        }
+        emitUpTo(target);
+    }
+
+    // For continuous local streaming: reveal text at ~75 ms/char (starts simultaneously and leads voice)
+    void updateByElapsedSamples(size_t playedSamples) {
+        if (cb_ == nullptr || charEnds_.empty()) {
+            return;
+        }
+        const uint32_t playedMs = static_cast<uint32_t>((playedSamples * 1000ULL) / sampleRate_);
+        size_t target = 1 + (playedMs / 75);
+        if (target > charEnds_.size()) {
+            target = charEnds_.size();
+        }
+        emitUpTo(target);
+    }
+
+    void flushRemaining() {
+        if (cb_ != nullptr && !charEnds_.empty()) {
+            emitUpTo(charEnds_.size());
+        }
+    }
+
+  private:
+    void emitUpTo(size_t targetCharCount) {
+        if (targetCharCount <= emittedChars_) {
+            return;
+        }
+        const size_t startByte = (emittedChars_ == 0) ? 0 : charEnds_[emittedChars_ - 1];
+        const size_t endByte = charEnds_[targetCharCount - 1];
+        emittedChars_ = targetCharCount;
+        if (endByte > startByte) {
+            cb_(text_.substr(startByte, endByte - startByte), ctx_);
+        }
+    }
+
+    const std::string &text_;
+    TtsTextDeltaCallback cb_ = nullptr;
+    void *ctx_ = nullptr;
+    uint32_t sampleRate_ = 16000;
+    std::vector<size_t> charEnds_;
+    size_t emittedChars_ = 0;
+};
+
+}  // namespace
+
+bool TtsEngine::begin(AudioOutput &audioOut, const AppSettings &settings) {
+    audioOut_ = &audioOut;
+    settings_ = settings;
+
+    if (!settings_.ttsEnabled || !audioOut_->isReady()) {
+        Serial.println("[TTS] Disabled or audio output not ready");
+        return true;
+    }
+
+    if (settings_.ttsProvider == "local" || settings_.ttsProvider == "auto") {
+        initLocalTts();
+    }
+
+    Serial.printf("[TTS] Ready | mode=%s | local=%s | cloud=%s\n",
+                  settings_.ttsProvider.c_str(),
+                  isLocalReady() ? "ON" : "OFF",
+                  isCloudConfigured() ? (useGeminiProvider() ? "Gemini" : "OpenAI") : "OFF");
+    return true;
+}
+
+void TtsEngine::end() {
+    if (localTts_ != nullptr) {
+        esp_tts_destroy(localTts_);
+        localTts_ = nullptr;
+    }
+    if (localVoice_ != nullptr) {
+        esp_tts_voice_set_free(localVoice_);
+        localVoice_ = nullptr;
+    }
+    if (mappedVoiceData_ != nullptr) {
+        esp_partition_munmap(mmapHandle_);
+        mappedVoiceData_ = nullptr;
+        mmapHandle_ = 0;
+    }
+    if (psramVoiceData_ != nullptr) {
+        heap_caps_free(psramVoiceData_);
+        psramVoiceData_ = nullptr;
+    }
+}
+
+bool TtsEngine::initLocalTts() {
+    if (localTts_ != nullptr) {
+        return true;
+    }
+
+    const char *label = settings_.ttsLocalPartition.empty() ? "spiffs" : settings_.ttsLocalPartition.c_str();
+    const esp_partition_t *part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, label);
+    if (part == nullptr) {
+        Serial.printf("[TTS] Local voice partition '%s' not found\n", label);
+        return false;
+    }
+
+    const size_t mapSize = (part->size < LOCAL_VOICE_MAP) ? part->size : LOCAL_VOICE_MAP;
+    void *voicePtr = nullptr;
+
+    esp_err_t err = esp_partition_mmap(part, 0, mapSize, ESP_PARTITION_MMAP_DATA, &mappedVoiceData_, &mmapHandle_);
+    if (err == ESP_OK && mappedVoiceData_ != nullptr) {
+        voicePtr = const_cast<void *>(mappedVoiceData_);
+    } else {
+        Serial.printf("[TTS] mmap failed (err=0x%x), loading voice data into PSRAM...\n", err);
+        psramVoiceData_ = heap_caps_malloc(mapSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (psramVoiceData_ == nullptr) {
+            Serial.println("[TTS] Failed to allocate PSRAM for local voice data");
+            return false;
+        }
+        if (esp_partition_read(part, 0, psramVoiceData_, mapSize) != ESP_OK) {
+            heap_caps_free(psramVoiceData_);
+            psramVoiceData_ = nullptr;
+            return false;
+        }
+        voicePtr = psramVoiceData_;
+    }
+
+    // Verify valid xiaole voice header (prevents crashing on erased 0xFF flash)
+    if (memcmp(voicePtr, "xiaole", 6) != 0) {
+        Serial.printf("[TTS] Partition '%s' (0x%lx) does not contain xiaole voice data\n",
+                      label, static_cast<unsigned long>(part->address));
+        end();
+        return false;
+    }
+
+    localVoice_ = esp_tts_voice_set_init(&esp_tts_voice_template, voicePtr);
+    if (localVoice_ == nullptr) {
+        Serial.println("[TTS] esp_tts_voice_set_init failed");
+        end();
+        return false;
+    }
+
+    localTts_ = esp_tts_create(localVoice_);
+    if (localTts_ == nullptr) {
+        Serial.println("[TTS] esp_tts_create failed");
+        end();
+        return false;
+    }
+
+    localSampleRate_ = (localVoice_->sample_rate >= 8000 && localVoice_->sample_rate <= 48000)
+                           ? static_cast<uint32_t>(localVoice_->sample_rate)
+                           : 16000;
+    Serial.printf("[TTS] Local ESP-TTS ready | voice=%s | fmt=%s | %lu Hz | speed=%d\n",
+                  localVoice_->voice_name ? localVoice_->voice_name : "xiaole",
+                  localVoice_->format ? localVoice_->format : "amrwb",
+                  static_cast<unsigned long>(localSampleRate_),
+                  settings_.ttsLocalSpeed);
+    return true;
+}
+
+bool TtsEngine::useGeminiProvider() const {
+    if (isNonEmpty(SECRET_TTS_API_URL)) {
+        return strContains(SECRET_TTS_API_URL, "generativelanguage.googleapis.com");
+    }
+    return strContains(SECRET_LLM_API_URL, "generativelanguage.googleapis.com");
+}
+
+bool TtsEngine::isCloudConfigured() const {
+    if (isNonEmpty(SECRET_TTS_API_KEY)) {
+        return true;
+    }
+    if (useGeminiProvider() && isNonEmpty(SECRET_LLM_API_KEY)) {
+        return true;
+    }
+    return false;
+}
+
+bool TtsEngine::isConfigured() const {
+    if (!settings_.ttsEnabled || audioOut_ == nullptr || !audioOut_->isReady()) {
+        return false;
+    }
+    if (settings_.ttsProvider == "local") {
+        return isLocalReady();
+    }
+    if (settings_.ttsProvider == "cloud") {
+        return isCloudConfigured();
+    }
+    return isLocalReady() || isCloudConfigured();
+}
+
+void TtsEngine::requestStop() {
+    stopRequested_ = true;
+    if (audioOut_ != nullptr) {
+        audioOut_->requestStop();
+    }
+}
+
+void TtsEngine::clearStop() {
+    stopRequested_ = false;
+    if (audioOut_ != nullptr) {
+        audioOut_->clearStop();
+    }
+}
+
+std::string TtsEngine::prepareLocalChineseText(const std::string &in) {
+    std::string s = in;
+    replaceAll(s, "AI", "人工智能");
+    replaceAll(s, "Wi-Fi", "无线网");
+    replaceAll(s, "WiFi", "无线网");
+    replaceAll(s, "℃", "摄氏度");
+    replaceAll(s, "°C", "摄氏度");
+    replaceAll(s, "%", "百分之");
+    replaceAll(s, "+", "加");
+    replaceAll(s, "=", "等于");
+    replaceAll(s, "*", "");
+    replaceAll(s, "#", "");
+    replaceAll(s, "`", "");
+    replaceAll(s, "\n", "，");
+    replaceAll(s, "\r", "");
+    return s;
+}
+
+bool TtsEngine::speak(const std::string &text, std::string &outErr,
+                      TtsTextDeltaCallback deltaCb, void *deltaCtx) {
+    if (text.empty() || !isConfigured() || stopRequested_) {
+        return false;
+    }
+    if (audioOut_ != nullptr) {
+        audioOut_->clearStop();
+    }
+
+    if (settings_.ttsProvider == "local") {
+        return speakLocal(text, outErr, deltaCb, deltaCtx);
+    }
+
+    if (settings_.ttsProvider == "auto") {
+        if (isCloudConfigured() && WiFi.status() == WL_CONNECTED) {
+            bool ok = useGeminiProvider()
+                          ? speakGemini(text, outErr, deltaCb, deltaCtx)
+                          : speakOpenAi(text, outErr, deltaCb, deltaCtx);
+            if (ok || stopRequested_) {
+                return ok;
+            }
+            Serial.printf("[TTS] Cloud failed (%s), falling back to local ESP-TTS\n", outErr.c_str());
+        }
+        return speakLocal(text, outErr, deltaCb, deltaCtx);
+    }
+
+    // Cloud-only mode
+    if (WiFi.status() != WL_CONNECTED) {
+        outErr = "Wi-Fi 未连接";
+        return false;
+    }
+    return useGeminiProvider()
+               ? speakGemini(text, outErr, deltaCb, deltaCtx)
+               : speakOpenAi(text, outErr, deltaCb, deltaCtx);
+}
+
+bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
+                           TtsTextDeltaCallback deltaCb, void *deltaCtx) {
+    if (localTts_ == nullptr || audioOut_ == nullptr) {
+        outErr = "本地离线语音未就绪";
+        return false;
+    }
+
+    const std::string clean = prepareLocalChineseText(text);
+    if (clean.empty()) {
+        return false;
+    }
+
+    audioOut_->setSampleRate(localSampleRate_);
+
+    // Single continuous parse avoids long artificial pauses at commas/periods
+    if (!esp_tts_parse_chinese(localTts_, clean.c_str())) {
+        outErr = "本地语音文本解析失败";
+        return false;
+    }
+
+    unsigned int speed = static_cast<unsigned int>(
+        settings_.ttsLocalSpeed < 0 ? 0 : (settings_.ttsLocalSpeed > 5 ? 5 : settings_.ttsLocalSpeed));
+
+    SyncTextEmitter emitter(text, localSampleRate_, deltaCb, deltaCtx);
+    const uint32_t t0 = millis();
+    size_t totalSamples = 0;
+    bool interrupted = false;
+
+    // Emit initial character and give Core 1 DisplayUI ~20 ms to paint the bubble simultaneously with first audio
+    if (deltaCb != nullptr) {
+        emitter.updateByElapsedSamples(0);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    const UBaseType_t prevPrio = uxTaskPriorityGet(nullptr);
+    if (prevPrio < 5) {
+        vTaskPrioritySet(nullptr, 5);
+    }
+
+    while (true) {
+        if (stopRequested_) {
+            interrupted = true;
+            break;
+        }
+        int len = 0;
+        short *pcm = esp_tts_stream_play(localTts_, &len, speed);
+        if (pcm == nullptr || len <= 0) {
+            break;
+        }
+        audioOut_->writePcm16(pcm, static_cast<size_t>(len), 500);
+        totalSamples += static_cast<size_t>(len);
+        if (!stopRequested_) {
+            emitter.updateByElapsedSamples(totalSamples);
+        }
+    }
+
+    esp_tts_stream_reset(localTts_);
+    audioOut_->writeSilenceMs(interrupted ? 20 : 40);
+
+    if (prevPrio < 5) {
+        vTaskPrioritySet(nullptr, prevPrio);
+    }
+
+    if (interrupted) {
+        Serial.println("[TTS] Local playback interrupted");
+        return false;
+    }
+    emitter.flushRemaining();
+    const uint32_t audioMs = static_cast<uint32_t>((totalSamples * 1000ULL) / localSampleRate_);
+    Serial.printf("[TTS] Local played %lu ms audio (%lu ms wall, %lu Hz)\n",
+                  static_cast<unsigned long>(audioMs),
+                  static_cast<unsigned long>(millis() - t0),
+                  static_cast<unsigned long>(localSampleRate_));
+    return totalSamples > 0;
+}
+
+bool TtsEngine::speakGemini(const std::string &text, std::string &outErr,
+                            TtsTextDeltaCallback deltaCb, void *deltaCtx) {
+    const char *apiKey = isNonEmpty(SECRET_TTS_API_KEY) ? SECRET_TTS_API_KEY : SECRET_LLM_API_KEY;
+    const std::string model = isNonEmpty(SECRET_TTS_MODEL) ? SECRET_TTS_MODEL : settings_.ttsModel;
+    const std::string voice = isNonEmpty(SECRET_TTS_VOICE) ? SECRET_TTS_VOICE : settings_.ttsVoice;
+
+    std::string url;
+    if (isNonEmpty(SECRET_TTS_API_URL)) {
+        url = SECRET_TTS_API_URL;
+    } else {
+        url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
+    }
+    url += (url.find('?') == std::string::npos) ? "?key=" : "&key=";
+    url += apiKey;
+
+    cJSON *req = cJSON_CreateObject();
+    cJSON *contents = cJSON_AddArrayToObject(req, "contents");
+    cJSON *contentObj = cJSON_CreateObject();
+    cJSON *parts = cJSON_AddArrayToObject(contentObj, "parts");
+    cJSON *partObj = cJSON_CreateObject();
+    const std::string prompt = settings_.ttsStylePrompt + text;
+    cJSON_AddStringToObject(partObj, "text", prompt.c_str());
+    cJSON_AddItemToArray(parts, partObj);
+    cJSON_AddItemToArray(contents, contentObj);
+
+    cJSON *genCfg = cJSON_AddObjectToObject(req, "generationConfig");
+    cJSON *modalities = cJSON_AddArrayToObject(genCfg, "responseModalities");
+    cJSON_AddItemToArray(modalities, cJSON_CreateString("AUDIO"));
+
+    cJSON *speechCfg = cJSON_AddObjectToObject(genCfg, "speechConfig");
+    cJSON *voiceCfg = cJSON_AddObjectToObject(speechCfg, "voiceConfig");
+    cJSON *prebuilt = cJSON_AddObjectToObject(voiceCfg, "prebuiltVoiceConfig");
+    cJSON_AddStringToObject(prebuilt, "voiceName", voice.empty() ? "Kore" : voice.c_str());
+
+    char *payload = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (payload == nullptr) {
+        outErr = "TTS 请求构造失败";
+        return false;
+    }
+
+    PsramPcmBuffer pcmBuf;
+    if (!pcmBuf.ready()) {
+        cJSON_free(payload);
+        outErr = "PSRAM 音频缓存分配失败";
+        return false;
+    }
+
+    HTTPClient http;
+    WiFiClientSecure tlsClient;
+    const char *headerKeys[] = {"Transfer-Encoding"};
+    tlsClient.setInsecure();
+    tlsClient.setTimeout(settings_.httpTimeoutMs);
+    tlsClient.setHandshakeTimeout(12);
+
+    if (!http.begin(tlsClient, url.c_str())) {
+        cJSON_free(payload);
+        outErr = "无法连接 TTS 服务";
+        return false;
+    }
+
+    http.collectHeaders(headerKeys, 1);
+    http.setConnectTimeout(10000);
+    http.setAcceptEncoding("identity");
+    http.setTimeout(settings_.httpTimeoutMs);
+    http.addHeader("Content-Type", "application/json");
+
+    const uint32_t t0 = millis();
+    const int code = http.POST(reinterpret_cast<uint8_t *>(payload), strlen(payload));
+    cJSON_free(payload);
+
+    if (code <= 0) {
+        Serial.printf("[TTS] Gemini HTTP error: %s\n", http.errorToString(code).c_str());
+        http.end();
+        outErr = "TTS 网络超时";
+        return false;
+    }
+    if (code < 200 || code >= 300) {
+        const String resp = http.getString();
+        Serial.printf("[TTS] Gemini HTTP %d: %s\n", code, resp.c_str());
+        http.end();
+        outErr = "TTS 接口错误 (" + std::to_string(code) + ")";
+        return false;
+    }
+
+    String te = http.header("Transfer-Encoding");
+    te.toLowerCase();
+    const int contentLen = http.getSize();
+    const bool isChunked = (te.indexOf("chunked") >= 0) || (contentLen < 0);
+
+    GeminiAudioJsonParser parser(pcmBuf, settings_.ttsSampleRate);
+    NetworkClient *stream = http.getStreamPtr();
+    if (stream != nullptr) {
+        readHttpBodyStream(*stream, isChunked, contentLen, settings_.httpTimeoutMs + 15000,
+                           stopRequested_,
+                           [&](const uint8_t *buf, size_t n) { parser.feed(buf, n); });
+    }
+    parser.finish();
+    http.end();
+
+    if (stopRequested_) {
+        Serial.println("[TTS] Gemini aborted by user");
+        return false;
+    }
+    if (pcmBuf.samples() == 0) {
+        outErr = "TTS 未返回音频";
+        return false;
+    }
+
+    const uint32_t dlMs = millis() - t0;
+    const uint32_t audioMs = static_cast<uint32_t>((pcmBuf.samples() * 1000ULL) / parser.sampleRate());
+    Serial.printf("[TTS] Gemini dl=%lu ms | play=%lu ms (%lu Hz)\n",
+                  static_cast<unsigned long>(dlMs),
+                  static_cast<unsigned long>(audioMs),
+                  static_cast<unsigned long>(parser.sampleRate()));
+
+    audioOut_->setSampleRate(parser.sampleRate());
+    SyncTextEmitter emitter(text, parser.sampleRate(), deltaCb, deltaCtx);
+    const bool finished = audioOut_->playPcmBuffer(
+        pcmBuf.data(), pcmBuf.samples(),
+        deltaCb ? SyncTextEmitter::onProgress : nullptr,
+        deltaCb ? &emitter : nullptr);
+    if (finished) {
+        emitter.flushRemaining();
+    } else {
+        Serial.println("[TTS] Playback interrupted");
+    }
+    return finished;
+}
+
+bool TtsEngine::speakOpenAi(const std::string &text, std::string &outErr,
+                            TtsTextDeltaCallback deltaCb, void *deltaCtx) {
+    const char *url = SECRET_TTS_API_URL;
+    const char *apiKey = SECRET_TTS_API_KEY;
+    const std::string model = isNonEmpty(SECRET_TTS_MODEL) ? SECRET_TTS_MODEL : "tts-1";
+    const std::string voice = isNonEmpty(SECRET_TTS_VOICE) ? SECRET_TTS_VOICE : "alloy";
+
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddStringToObject(req, "model", model.c_str());
+    cJSON_AddStringToObject(req, "input", text.c_str());
+    cJSON_AddStringToObject(req, "voice", voice.c_str());
+    cJSON_AddStringToObject(req, "response_format", "pcm");
+
+    char *payload = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (payload == nullptr) {
+        outErr = "TTS 请求构造失败";
+        return false;
+    }
+
+    PsramPcmBuffer pcmBuf;
+    if (!pcmBuf.ready()) {
+        cJSON_free(payload);
+        outErr = "PSRAM 音频缓存分配失败";
+        return false;
+    }
+
+    HTTPClient http;
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    const char *headerKeys[] = {"Transfer-Encoding"};
+    bool begun = false;
+    if (isHttps(url)) {
+        tlsClient.setInsecure();
+        tlsClient.setTimeout(settings_.httpTimeoutMs);
+        tlsClient.setHandshakeTimeout(12);
+        begun = http.begin(tlsClient, url);
+    } else {
+        begun = http.begin(plainClient, url);
+    }
+    if (!begun) {
+        cJSON_free(payload);
+        outErr = "无法连接 TTS 服务";
+        return false;
+    }
+
+    http.collectHeaders(headerKeys, 1);
+    http.setConnectTimeout(10000);
+    http.setAcceptEncoding("identity");
+    http.setTimeout(settings_.httpTimeoutMs);
+    if (isNonEmpty(apiKey)) {
+        http.addHeader("Authorization", String("Bearer ") + apiKey);
+    }
+    http.addHeader("Content-Type", "application/json");
+
+    const uint32_t t0 = millis();
+    const int code = http.POST(reinterpret_cast<uint8_t *>(payload), strlen(payload));
+    cJSON_free(payload);
+
+    if (code <= 0) {
+        Serial.printf("[TTS] OpenAI HTTP error: %s\n", http.errorToString(code).c_str());
+        http.end();
+        outErr = "TTS 网络超时";
+        return false;
+    }
+    if (code < 200 || code >= 300) {
+        const String resp = http.getString();
+        Serial.printf("[TTS] OpenAI HTTP %d: %s\n", code, resp.c_str());
+        http.end();
+        outErr = "TTS 接口错误 (" + std::to_string(code) + ")";
+        return false;
+    }
+
+    String te = http.header("Transfer-Encoding");
+    te.toLowerCase();
+    const int contentLen = http.getSize();
+    const bool isChunked = (te.indexOf("chunked") >= 0) || (contentLen < 0);
+
+    uint32_t playRate = settings_.ttsSampleRate;
+    uint8_t headerBuf[44];
+    size_t headerLen = 0;
+    bool headerChecked = false;
+
+    NetworkClient *stream = http.getStreamPtr();
+    if (stream != nullptr) {
+        readHttpBodyStream(*stream, isChunked, contentLen, settings_.httpTimeoutMs + 15000,
+                           stopRequested_,
+                           [&](const uint8_t *buf, size_t n) {
+                               size_t off = 0;
+                               if (!headerChecked) {
+                                   while (off < n && headerLen < 44) {
+                                       headerBuf[headerLen++] = buf[off++];
+                                       if (headerLen == 4 && memcmp(headerBuf, "RIFF", 4) != 0) {
+                                           headerChecked = true;
+                                           pcmBuf.pushBytes(headerBuf, headerLen);
+                                           break;
+                                       }
+                                   }
+                                   if (!headerChecked && headerLen == 44) {
+                                       headerChecked = true;
+                                       if (memcmp(headerBuf, "RIFF", 4) == 0 &&
+                                           memcmp(headerBuf + 8, "WAVE", 4) == 0) {
+                                           uint32_t wavRate = 0;
+                                           memcpy(&wavRate, headerBuf + 24, 4);
+                                           if (wavRate >= 8000 && wavRate <= 48000) {
+                                               playRate = wavRate;
+                                           }
+                                       } else {
+                                           pcmBuf.pushBytes(headerBuf, headerLen);
+                                       }
+                                   }
+                               }
+                               if (headerChecked && off < n) {
+                                   pcmBuf.pushBytes(buf + off, n - off);
+                               }
+                           });
+    }
+    if (!headerChecked && headerLen > 0) {
+        pcmBuf.pushBytes(headerBuf, headerLen);
+    }
+    http.end();
+
+    if (stopRequested_) {
+        Serial.println("[TTS] OpenAI aborted by user");
+        return false;
+    }
+    if (pcmBuf.samples() == 0) {
+        outErr = "TTS 未返回音频";
+        return false;
+    }
+
+    const uint32_t dlMs = millis() - t0;
+    const uint32_t audioMs = static_cast<uint32_t>((pcmBuf.samples() * 1000ULL) / playRate);
+    Serial.printf("[TTS] OpenAI dl=%lu ms | play=%lu ms (%lu Hz)\n",
+                  static_cast<unsigned long>(dlMs),
+                  static_cast<unsigned long>(audioMs),
+                  static_cast<unsigned long>(playRate));
+
+    audioOut_->setSampleRate(playRate);
+    SyncTextEmitter emitter(text, playRate, deltaCb, deltaCtx);
+    const bool finished = audioOut_->playPcmBuffer(
+        pcmBuf.data(), pcmBuf.samples(),
+        deltaCb ? SyncTextEmitter::onProgress : nullptr,
+        deltaCb ? &emitter : nullptr);
+    if (finished) {
+        emitter.flushRemaining();
+    } else {
+        Serial.println("[TTS] Playback interrupted");
+    }
+    return finished;
+}

@@ -17,46 +17,65 @@ struct AppSettings {
 
     // Audio
     uint32_t sampleRate = 16000;
-    uint32_t uploadSampleRate = 8000;
+    uint32_t uploadSampleRate = 16000;
     uint8_t micGainShift = 14;
+    bool hpfEnabled = true;
+    bool nsEnabled = true;
+    int nsMode = 2;
 
     // WakeNet & MultiNet
     std::string modelPartition = "model";
+    int wakenetMode = 95;
     float wakenetThreshold = 0.0f;
-    float customWakeThreshold = 0.25f;
+    float customWakeThreshold = 0.2f;
     int customWakeDurationMs = 3000;
     std::vector<WakePhraseConfig> wakePhrases;
 
     // VAD recording
-    int vadMode = 3;
-    int vadMinNoiseMs = 600;
+    int vadMode = 4;
+    int vadMinNoiseMs = 180;
+    float vadNetThreshold = 0.72f;
     float vadEnergyThresholdDb = -42.0f;
-    uint32_t wakeGuardMs = 450;
-    uint32_t preRollMs = 280;
-    uint32_t minSpeechMs = 280;
-    uint32_t silenceTimeoutMs = 1500;
-    uint32_t noSpeechTimeoutMs = 6000;
-    uint32_t minRecordMs = 400;
+    float snrMarginDb = 7.0f;
+    float speechDropDb = 14.0f;
+    uint32_t wakeGuardMs = 180;
+    uint32_t preRollMs = 350;
+    uint32_t minSpeechMs = 160;
+    uint32_t minContinueSpeechMs = 96;
+    uint32_t silenceTimeoutMs = 800;
+    uint32_t noSpeechTimeoutMs = 4500;
+    uint32_t minRecordMs = 320;
     uint32_t maxRecordMs = 12000;
+
+    // TTS & speaker output
+    bool ttsEnabled = true;
+    std::string ttsProvider = "local";
+    std::string ttsLocalPartition = "spiffs";
+    int ttsLocalSpeed = 2;
+    int ttsVolume = 70;
+    uint32_t ttsSampleRate = 24000;
+    std::string ttsModel = "gemini-2.5-flash-preview-tts";
+    std::string ttsVoice = "Kore";
+    std::string ttsStylePrompt = "用自然友好、语速适中的语调朗读：";
+    bool ttsWakeChime = true;
+    bool ttsSpeakGreeting = true;
 
     // Chat
     std::string assistantName = "小智";
     std::string greeting = "你好！我是小智，你的AI助手";
-    std::string wakeHint = "喊「小智小智」或「你好小智」";
     std::string systemPrompt = "你是小智，用户的随身AI助手。请用简洁自然的中文回答，每次回复控制在60字以内，不使用Markdown格式。";
     int maxHistoryTurns = 6;
     int maxUiMessages = 12;
     std::string sttLanguage = "zh";
     bool liveSttEnabled = true;
-    uint32_t liveSttIntervalMs = 1200;
+    uint32_t liveSttIntervalMs = 900;
     bool directAudio = false;
     bool llmStream = true;
     bool llmDisableThinking = true;
 
     // UI
     std::string bootText = "加载中……";
-    uint32_t meterIntervalMs = 66;
-    uint32_t streamCharDelayMs = 35;
+    uint32_t streamCharDelayMs = 20;
 
     // Network
     uint32_t wifiTimeoutMs = 8000;

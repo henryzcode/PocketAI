@@ -5,11 +5,15 @@
   },
   "audio": {
     "sample_rate": 16000,
-    "upload_sample_rate": 8000,
-    "mic_gain_shift": 14
+    "upload_sample_rate": 16000,
+    "mic_gain_shift": 14,
+    "hpf_enabled": true,
+    "ns_enabled": false,
+    "ns_mode": 1
   },
   "wake": {
     "model_partition": "model",
+    "wakenet_mode": 95,
     "wakenet_threshold": 0.0,
     "custom_wake_threshold": 0.2,
     "custom_wake_duration_ms": 3000,
@@ -20,34 +24,49 @@
   },
   "vad": {
     "mode": 3,
-    "min_noise_ms": 600,
-    "energy_threshold_db": -42.0,
-    "wake_guard_ms": 450,
-    "pre_roll_ms": 280,
-    "min_speech_ms": 280,
-    "silence_timeout_ms": 1500,
-    "no_speech_timeout_ms": 6000,
-    "min_record_ms": 400,
+    "min_noise_ms": 200,
+    "vadnet_threshold": 0.0,
+    "energy_threshold_db": -48.0,
+    "snr_margin_db": 5.5,
+    "speech_drop_db": 18.0,
+    "wake_guard_ms": 120,
+    "pre_roll_ms": 350,
+    "min_speech_ms": 120,
+    "min_continue_speech_ms": 64,
+    "silence_timeout_ms": 850,
+    "no_speech_timeout_ms": 5000,
+    "min_record_ms": 280,
     "max_record_ms": 12000
+  },
+  "tts": {
+    "enabled": true,
+    "provider": "local",
+    "local_partition": "spiffs",
+    "local_speed": 3,
+    "volume": 70,
+    "sample_rate": 24000,
+    "model": "gemini-2.5-flash-preview-tts",
+    "voice": "Kore",
+    "style_prompt": "用自然友好、语速适中的语调朗读：",
+    "wake_chime": true,
+    "speak_greeting": true
   },
   "chat": {
     "assistant_name": "小智",
     "greeting": "你好！我是小智，你的AI助手",
-    "wake_hint": "",
-    "system_prompt": "你是小智，用户的随身AI助手。请用简洁自然的中文回答，每次回复控制在60字以内，不使用Markdown格式。",
+    "system_prompt": "你是小智，用户的随身AI助手。请用简洁自然的简体中文回答，每次回复控制在60字以内，不使用Markdown格式和表情符号。",
     "max_history_turns": 6,
     "max_ui_messages": 12,
     "stt_language": "zh",
     "live_stt_enabled": true,
-    "live_stt_interval_ms": 1200,
+    "live_stt_interval_ms": 1600,
     "direct_audio": false,
     "llm_stream": true,
     "llm_disable_thinking": true
   },
   "ui": {
     "boot_text": "加载中……",
-    "meter_interval_ms": 66,
-    "stream_char_delay_ms": 35
+    "stream_char_delay_ms": 20
   },
   "network": {
     "wifi_timeout_ms": 8000,

@@ -1,6 +1,8 @@
 #include "app_settings.h"
 #include "audio_input.h"
+#include "audio_output.h"
 #include "display_ui.h"
+#include "tts_engine.h"
 #include "voice_chat.h"
 #include "wake_engine.h"
 #include <Arduino.h>
@@ -16,12 +18,16 @@ enum class AppState : uint8_t {
 AppSettings settings;
 DisplayUI ui;
 AudioInput audioIn;
+AudioOutput audioOut;
 WakeEngine wakeEngine;
+TtsEngine ttsEngine;
 VoiceChat voiceChat;
 
 AppState appState = AppState::IDLE;
-uint32_t lastMeterMs = 0;
 bool workerDone = false;
+uint32_t idleClearSubtitleAtMs = 0;
+
+constexpr uint32_t SUBTITLE_IDLE_HOLD_MS = 3000;
 
 void onAfeAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad, void *ctx) {
     static_cast<VoiceChat *>(ctx)->onAudioFrame(pcm, samples, vad);
@@ -40,10 +46,50 @@ std::string idleHeaderStatus() {
     return voiceChat.isWiFiConnected() ? "在线" : "离线";
 }
 
-void enterIdle() {
+FaceMode idleFaceMode() {
+    return voiceChat.isWiFiConnected() ? FaceMode::NEUTRAL : FaceMode::SLEEPY;
+}
+
+bool startsWith(const char *str, const char *prefix) {
+    if (!str || !prefix) return false;
+    return strncmp(str, prefix, strlen(prefix)) == 0;
+}
+
+void enterIdle(bool holdSubtitle = false) {
     appState = AppState::IDLE;
-    ui.setStatus(idleHeaderStatus(), settings.wakeHint);
+    ui.setStatus(idleHeaderStatus());
+    if (holdSubtitle) {
+        const FaceMode cur = ui.faceMode();
+        if (cur != FaceMode::HAPPY && cur != FaceMode::SAD && cur != FaceMode::ANGRY) {
+            ui.setFaceMode(idleFaceMode());
+        }
+        idleClearSubtitleAtMs = millis() + SUBTITLE_IDLE_HOLD_MS;
+        ui.renderFrame();
+    } else {
+        ui.setFaceMode(idleFaceMode());
+        idleClearSubtitleAtMs = 0;
+        ui.clearSubtitle();
+    }
+    wakeEngine.resetVad();
     wakeEngine.setWakeWordEnabled(true);
+}
+
+void enterListening() {
+    appState = AppState::LISTENING;
+    idleClearSubtitleAtMs = 0;
+    wakeEngine.setWakeWordEnabled(false);
+    ui.setFaceMode(FaceMode::LISTENING);
+    ui.setStatus("请说话");
+    ui.clearSubtitle();
+    if (settings.ttsWakeChime && audioOut.isReady()) {
+        voiceChat.setPlaybackActive(true);
+        audioOut.clearStop();
+        audioOut.playWakeChime();
+        delay(80);
+        voiceChat.setPlaybackActive(false);
+    }
+    wakeEngine.resetVad();
+    voiceChat.startRecording();
 }
 
 }  // namespace
@@ -56,8 +102,6 @@ void setup() {
     settings.load();
 
     ui.begin(settings.lcdBrightness, settings.lcdRotation);
-    ui.setAssistantName(settings.assistantName);
-    ui.setMaxMessages(settings.maxUiMessages);
     ui.showBoot(settings.bootText.c_str());
 
     Serial.printf("PSRAM: %lu / %lu bytes free | Heap: %lu bytes free\n",
@@ -69,8 +113,14 @@ void setup() {
         haltWithError("PSRAM 未就绪", "检查 OPI PSRAM 配置");
     }
 
-    if (!audioIn.begin(settings.sampleRate, settings.micGainShift)) {
+    if (!audioIn.begin(settings.sampleRate, settings.micGainShift, settings.hpfEnabled)) {
         haltWithError("麦克风初始化失败", "检查 INMP441 接线");
+    }
+
+    if (settings.ttsEnabled) {
+        if (!audioOut.begin(settings.ttsSampleRate, settings.ttsVolume)) {
+            Serial.println("[WARN] MAX98357A init failed, continuing without TTS");
+        }
     }
 
     if (!wakeEngine.begin(audioIn, settings)) {
@@ -81,83 +131,128 @@ void setup() {
         haltWithError("语音缓存分配失败", "检查 PSRAM 状态");
     }
 
+    ttsEngine.begin(audioOut, settings);
+    voiceChat.setTtsEngine(&ttsEngine);
+
     wakeEngine.setAudioFrameCallback(onAfeAudioFrame, &voiceChat);
     voiceChat.connectWiFi();
 
-    ui.setStatus(idleHeaderStatus(), settings.wakeHint);
-    ui.addMessage(ChatRole::ASSISTANT, settings.greeting);
-    appState = AppState::IDLE;
+    if (settings.ttsSpeakGreeting && ttsEngine.isConfigured() &&
+        (ttsEngine.isLocalReady() || voiceChat.isWiFiConnected())) {
+        // Keep wake-word off during boot greeting ("你好！我是小智") to avoid self-triggering
+        wakeEngine.setWakeWordEnabled(false);
+        appState = AppState::PROCESSING;
+        workerDone = false;
+        ui.setFaceMode(FaceMode::SPEAKING);
+        ui.setStatus("播报中...");
+        ui.startAssistantStream();
+        ui.renderFrame();
+        if (!voiceChat.startSpeakText(settings.greeting)) {
+            ui.setFaceMode(FaceMode::HAPPY);
+            ui.setSubtitle(settings.greeting);
+            enterIdle(true);
+        }
+    } else {
+        ui.setFaceMode(FaceMode::HAPPY);
+        ui.setStatus(idleHeaderStatus());
+        ui.setSubtitle(settings.greeting);
+        appState = AppState::IDLE;
+        idleClearSubtitleAtMs = millis() + SUBTITLE_IDLE_HOLD_MS;
+    }
 
-    Serial.println("[READY] PocketAI chat ready");
+    Serial.println("[READY] PocketAI RoboEyes UI ready");
 }
 
 void loop() {
     const uint32_t now = millis();
 
     if (appState == AppState::IDLE) {
+        if (idleClearSubtitleAtMs != 0 && static_cast<int32_t>(now - idleClearSubtitleAtMs) >= 0) {
+            idleClearSubtitleAtMs = 0;
+            ui.setFaceMode(idleFaceMode());
+            ui.setStatus(idleHeaderStatus());
+            ui.clearSubtitle();
+        }
+
         WakeEvent evt;
         if (wakeEngine.pollWakeEvent(evt)) {
             Serial.printf("[WAKE] word=\"%s\" src=%s conf=%.2f vol=%.1f dBFS\n",
                           evt.word, evt.source, evt.confidence, evt.dataVolumeDb);
-            appState = AppState::LISTENING;
-            ui.setStatus("请说话", "我在听，请说话...");
-            voiceChat.startRecording();
-        } else if (now - lastMeterMs >= settings.meterIntervalMs) {
-            lastMeterMs = now;
-            ui.setAudioLevel(wakeEngine.lastVolumeDb(), wakeEngine.isSpeechActive());
+            enterListening();
         }
     } else if (appState == AppState::LISTENING) {
         voiceChat.tickListening(now);
 
-        // Drain live STT draft bubbles while the user is still speaking
         ChatEvent evt;
         while (voiceChat.pollEvent(evt)) {
             if (evt.type == ChatEventType::USER_DRAFT) {
-                ui.setLiveUserMessage(evt.text);
+                ui.setSubtitle(evt.text);
             }
         }
 
         if (voiceChat.hasDetectedSpeech()) {
-            ui.setStatus("聆听中", "正在听，说完停顿即可...");
-        }
-
-        if (now - lastMeterMs >= settings.meterIntervalMs) {
-            lastMeterMs = now;
-            ui.setAudioLevel(wakeEngine.lastVolumeDb(), wakeEngine.isSpeechActive());
+            ui.setStatus("聆听中");
         }
 
         if (voiceChat.isRecordingFinished()) {
             if (!voiceChat.hasValidSpeech()) {
                 Serial.println("[LISTENING] No speech detected, back to IDLE");
-                ui.clearLiveUserMessage();
-                enterIdle();
+                enterIdle(false);
             } else {
                 appState = AppState::PROCESSING;
                 workerDone = false;
-                ui.setStatus("处理中", "整理语音...");
+                ui.setFaceMode(FaceMode::THINKING);
+                ui.setStatus("识别中...");
+                ui.renderFrame();
                 if (!voiceChat.startProcessing()) {
-                    enterIdle();
+                    enterIdle(false);
+                } else {
+                    // Enable wake-word during processing & TTS playback for instant barge-in
+                    wakeEngine.setWakeWordEnabled(true);
                 }
             }
         }
     } else if (appState == AppState::PROCESSING) {
+        // Check barge-in wake word first: instantly interrupt LLM / TTS playback
+        WakeEvent wakeEvt;
+        if (wakeEngine.pollWakeEvent(wakeEvt)) {
+            Serial.printf("[BARGE-IN] word=\"%s\" src=%s conf=%.2f\n",
+                          wakeEvt.word, wakeEvt.source, wakeEvt.confidence);
+            voiceChat.abortProcessing();
+            ui.finishAssistantStream();
+            enterListening();
+            delay(10);
+            return;
+        }
+
         ChatEvent evt;
         while (voiceChat.pollEvent(evt)) {
             switch (evt.type) {
                 case ChatEventType::STATUS:
-                    ui.setStatus("处理中", evt.text);
+                    ui.setStatus(evt.text);
+                    if (startsWith(evt.text, "播报")) {
+                        ui.setFaceMode(FaceMode::SPEAKING);
+                        ui.startAssistantStream();
+                    } else if (startsWith(evt.text, "思考") || startsWith(evt.text, "识别")) {
+                        ui.setFaceMode(FaceMode::THINKING);
+                    }
                     break;
                 case ChatEventType::USER_DRAFT:
-                    ui.setLiveUserMessage(evt.text);
-                    break;
                 case ChatEventType::USER_MESSAGE:
-                    ui.addMessage(ChatRole::USER, evt.text);
+                    ui.setSubtitle(evt.text);
                     break;
                 case ChatEventType::ASSISTANT_DELTA:
+                    ui.setFaceMode(FaceMode::SPEAKING);
                     ui.appendAssistantStream(evt.text);
                     break;
                 case ChatEventType::ASSISTANT_MESSAGE:
-                    ui.addMessage(ChatRole::ASSISTANT, evt.text);
+                    if (strstr(evt.text, "失败") || strstr(evt.text, "错误") ||
+                        strstr(evt.text, "超时") || strstr(evt.text, "未连接")) {
+                        ui.setFaceMode(FaceMode::SAD);
+                    } else {
+                        ui.setFaceMode(FaceMode::HAPPY);
+                    }
+                    ui.setSubtitle(evt.text);
                     break;
                 case ChatEventType::DONE:
                     workerDone = true;
@@ -165,12 +260,14 @@ void loop() {
             }
         }
 
-        ui.tickStream(now, settings.streamCharDelayMs);
+        const uint32_t charDelay = voiceChat.isPlaybackActive() ? 0 : settings.streamCharDelayMs;
+        ui.tickStream(now, charDelay);
         if (workerDone && !ui.hasPendingStream()) {
             ui.finishAssistantStream();
-            enterIdle();
+            enterIdle(true);
         }
     }
 
-    delay(10);
+    ui.tickAnimation(now);
+    delay(5);
 }

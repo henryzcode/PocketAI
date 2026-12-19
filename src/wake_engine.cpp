@@ -55,12 +55,13 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
     afeCfg->ns_init = true;
     afeCfg->vad_init = true;
     afeCfg->vad_mode = static_cast<vad_mode_t>(clampedVad);
+    afeCfg->vad_min_speech_ms = 128;
     afeCfg->vad_min_noise_ms = settings.vadMinNoiseMs;
     afeCfg->vad_energy_threshold = settings.vadEnergyThresholdDb;
     afeCfg->wakenet_init = (wnPrimary != nullptr);
     afeCfg->wakenet_model_name = wnPrimary;
     afeCfg->wakenet_model_name_2 = wnSecondary;
-    afeCfg->wakenet_mode = DET_MODE_95;
+    afeCfg->wakenet_mode = (settings.wakenetMode == 90) ? DET_MODE_90 : DET_MODE_95;
     afeCfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
     afeCfg->afe_perferred_core = 0;
     afeCfg->afe_perferred_priority = 4;
@@ -89,9 +90,21 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
         return false;
     }
 
+    if (afeHandle_->print_pipeline != nullptr) {
+        afeHandle_->print_pipeline(afeData_);
+    }
+
+    if (afeHandle_->set_vadnet_threshold != nullptr &&
+        settings.vadNetThreshold >= 0.5f && settings.vadNetThreshold <= 0.9999f) {
+        afeHandle_->set_vadnet_threshold(afeData_, settings.vadNetThreshold);
+        Serial.printf("[WakeEngine] VadNet threshold=%.2f\n",
+                      afeHandle_->get_vadnet_threshold ? afeHandle_->get_vadnet_threshold(afeData_)
+                                                       : settings.vadNetThreshold);
+    }
+
     if (afeHandle_->set_vad_energy_threshold != nullptr) {
         afeHandle_->set_vad_energy_threshold(afeData_, settings.vadEnergyThresholdDb);
-        Serial.printf("[WakeEngine] VAD energy threshold set to %.1f dBFS\n",
+        Serial.printf("[WakeEngine] VAD energy threshold=%.1f dBFS\n",
                       afeHandle_->get_vad_energy_threshold ? afeHandle_->get_vad_energy_threshold(afeData_)
                                                            : settings.vadEnergyThresholdDb);
     }
@@ -118,11 +131,12 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
     running_ = true;
     wakeEnabled_ = true;
     mnCleanPending_ = false;
+    vadResetPending_ = false;
 
     BaseType_t okFeed = xTaskCreatePinnedToCore(
         feedTaskEntry, "sr_feed", 4096, this, 5, &feedTask_, 0);
     BaseType_t okDetect = xTaskCreatePinnedToCore(
-        detectTaskEntry, "sr_detect", 8192, this, 5, &detectTask_, 1);
+        detectTaskEntry, "sr_detect", 10240, this, 5, &detectTask_, 1);
 
     if (okFeed != pdPASS || okDetect != pdPASS) {
         end();
@@ -238,6 +252,10 @@ void WakeEngine::setWakeWordEnabled(bool enabled) {
     wakeEnabled_ = enabled;
 }
 
+void WakeEngine::resetVad() {
+    vadResetPending_ = true;
+}
+
 void WakeEngine::setAudioFrameCallback(AudioFrameCallback cb, void *ctx) {
     frameCb_ = cb;
     frameCbCtx_ = ctx;
@@ -248,6 +266,7 @@ void WakeEngine::emitWake(const char *word, const char *source, float confidence
         afeHandle_->disable_wakenet(afeData_);
     }
     wakeEnabled_ = false;
+    vadResetPending_ = true;
 
     WakeEvent evt = {};
     strncpy(evt.word, word ? word : "小智", sizeof(evt.word) - 1);
@@ -292,14 +311,18 @@ void WakeEngine::runFeedLoop() {
 
 void WakeEngine::runDetectLoop() {
     while (running_) {
+        if (vadResetPending_) {
+            vadResetPending_ = false;
+            if (afeHandle_->reset_vad != nullptr) {
+                afeHandle_->reset_vad(afeData_);
+            }
+        }
+
         afe_fetch_result_t *res = afeHandle_->fetch(afeData_);
         if (res == nullptr || res->ret_value == ESP_FAIL) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-
-        lastVolumeDb_ = res->data_volume;
-        speechActive_ = (res->vad_state == VAD_SPEECH);
 
         if (frameCb_ != nullptr && res->data != nullptr && res->data_size > 0) {
             frameCb_(res->data, res->data_size / sizeof(int16_t), res->vad_state, frameCbCtx_);

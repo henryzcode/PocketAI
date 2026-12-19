@@ -4,5 +4,6 @@
 include/secrets_gen.h
 include/embedded_settings.h
 models/cache/
+others/
 __pycache__/
 *.pyc

@@ -27,10 +27,8 @@ class WakeEngine {
 
     bool pollWakeEvent(WakeEvent &out);
     void setWakeWordEnabled(bool enabled);
+    void resetVad();
     void setAudioFrameCallback(AudioFrameCallback cb, void *ctx = nullptr);
-
-    float lastVolumeDb() const { return lastVolumeDb_; }
-    bool isSpeechActive() const { return speechActive_; }
 
   private:
     bool initChineseMultiNet(const AppSettings &settings);
@@ -57,8 +55,7 @@ class WakeEngine {
     volatile bool running_ = false;
     volatile bool wakeEnabled_ = true;
     volatile bool mnCleanPending_ = false;
-    volatile bool speechActive_ = false;
-    volatile float lastVolumeDb_ = -80.0f;
+    volatile bool vadResetPending_ = false;
 
     AudioFrameCallback frameCb_ = nullptr;
     void *frameCbCtx_ = nullptr;
