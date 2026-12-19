@@ -38,6 +38,14 @@ void onAfeAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad, void *
 void haltWithError(const char *line1, const char *line2) {
     Serial.printf("[FATAL] %s | %s\n", line1, line2 ? line2 : "");
     ui.showError(line1, line2);
+    if (ttsEngine.isLocalReady()) {
+        std::string spoken = line1 ? line1 : "";
+        if (line2 && line2[0] != '\0') {
+            if (!spoken.empty()) spoken += "，";
+            spoken += line2;
+        }
+        ttsEngine.speakLocalAlert(spoken);
+    }
     while (true) {
         delay(1000);
     }
@@ -122,14 +130,16 @@ void setup() {
         haltWithError("PSRAM 未就绪", "检查 OPI PSRAM 配置");
     }
 
-    if (!audioIn.begin(settings.sampleRate, settings.micGainShift, settings.hpfEnabled)) {
-        haltWithError("麦克风初始化失败", "检查 INMP441 接线");
-    }
-
+    // Initialize speaker & offline ESP-TTS early so any subsequent hardware/boot errors can speak aloud
     if (settings.ttsEnabled) {
         if (!audioOut.begin(settings.ttsSampleRate, settings.ttsVolume)) {
             Serial.println("[WARN] MAX98357A init failed, continuing without TTS");
         }
+    }
+    ttsEngine.begin(audioOut, settings);
+
+    if (!audioIn.begin(settings.sampleRate, settings.micGainShift, settings.hpfEnabled)) {
+        haltWithError("麦克风初始化失败", "检查 INMP441 接线");
     }
 
     if (!wakeEngine.begin(audioIn, settings)) {
@@ -140,33 +150,44 @@ void setup() {
         haltWithError("语音缓存分配失败", "检查 PSRAM 状态");
     }
 
-    ttsEngine.begin(audioOut, settings);
     voiceChat.setTtsEngine(&ttsEngine);
 
     wakeEngine.setAudioFrameCallback(onAfeAudioFrame, &voiceChat);
     voiceChat.connectWiFi();
 
-    if (settings.ttsSpeakGreeting && ttsEngine.isConfigured() &&
-        (ttsEngine.isLocalReady() || voiceChat.isWiFiConnected())) {
-        // Keep wake-word off during boot greeting ("你好！我是小智") to avoid self-triggering
+    bool bootAlert = false;
+    std::string bootSpoken = settings.greeting;
+    if (!voiceChat.hasApiConfig()) {
+        bootAlert = true;
+        bootSpoken = "你好，我是小智，请先在配置文件中填写无线网和接口密钥";
+    } else if (!voiceChat.isWiFiConnected()) {
+        bootAlert = true;
+        bootSpoken = "你好，我是小智，当前网络未连接，请检查无线网络";
+    }
+
+    const bool canSpeakBoot =
+        (bootAlert || settings.ttsSpeakGreeting) &&
+        (ttsEngine.isLocalReady() || (ttsEngine.isConfigured() && voiceChat.isWiFiConnected()));
+    if (canSpeakBoot) {
+        // Keep wake-word off during boot greeting/alert ("你好！我是小智") to avoid self-triggering
         wakeEngine.setWakeWordEnabled(false);
         appState = AppState::PROCESSING;
         workerDone = false;
         ttsSyncActive = true;
         ttsFirstDeltaMs = 0;
-        ui.setFaceMode(FaceMode::SPEAKING);
-        ui.setStatus("播报中...");
+        ui.setFaceMode(bootAlert ? FaceMode::SAD : FaceMode::SPEAKING);
+        ui.setStatus(bootAlert ? "报错中..." : "播报中...");
         ui.startAssistantStream();
         ui.renderFrame();
-        if (!voiceChat.startSpeakText(settings.greeting)) {
-            ui.setFaceMode(FaceMode::HAPPY);
-            ui.setSubtitle(settings.greeting);
+        if (!voiceChat.startSpeakText(bootSpoken, bootAlert)) {
+            ui.setFaceMode(bootAlert ? FaceMode::SAD : FaceMode::HAPPY);
+            ui.setSubtitle(bootSpoken);
             enterIdle(true);
         }
     } else {
-        ui.setFaceMode(FaceMode::HAPPY);
+        ui.setFaceMode(bootAlert ? FaceMode::SAD : FaceMode::HAPPY);
         ui.setStatus(idleHeaderStatus());
-        ui.setSubtitle(settings.greeting);
+        ui.setSubtitle(bootSpoken);
         appState = AppState::IDLE;
         idleClearSubtitleAtMs = millis() + SUBTITLE_IDLE_HOLD_MS;
     }
@@ -246,6 +267,11 @@ void loop() {
                         ttsFirstDeltaMs = 0;
                         ui.setFaceMode(FaceMode::SPEAKING);
                         ui.startAssistantStream();
+                    } else if (startsWith(evt.text, "报错")) {
+                        ttsSyncActive = true;
+                        ttsFirstDeltaMs = 0;
+                        ui.setFaceMode(FaceMode::SAD);
+                        ui.startAssistantStream();
                     } else if (startsWith(evt.text, "思考") || startsWith(evt.text, "识别")) {
                         ui.setFaceMode(FaceMode::THINKING);
                     }
@@ -260,7 +286,9 @@ void loop() {
                         Serial.printf("[UI-SYNC] First delta at %lu ms\n",
                                       static_cast<unsigned long>(now));
                     }
-                    ui.setFaceMode(FaceMode::SPEAKING);
+                    if (ui.faceMode() != FaceMode::SAD) {
+                        ui.setFaceMode(FaceMode::SPEAKING);
+                    }
                     ui.appendAssistantStream(evt.text);
                     break;
                 case ChatEventType::ASSISTANT_MESSAGE:

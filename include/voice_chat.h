@@ -49,7 +49,7 @@ class VoiceChat {
     bool hasValidSpeech() const;
 
     bool startProcessing();
-    bool startSpeakText(const std::string &text);
+    bool startSpeakText(const std::string &text, bool isError = false);
     void abortProcessing();
     bool isProcessing() const { return processing_; }
     bool pollEvent(ChatEvent &out);
@@ -84,7 +84,8 @@ class VoiceChat {
     void runWorkerLoop();
     void runWorker();
     void runSpeakOnly();
-    void speakReplyIfReady(const std::string &text, bool syncText);
+    void speakReplyIfReady(const std::string &text, bool syncText, bool isError = false);
+    void reportError(const std::string &msg);
     void postEvent(ChatEventType type, const std::string &text = "");
     void postDeltaChunked(const std::string &chunk);
 
@@ -154,6 +155,7 @@ class VoiceChat {
     TaskHandle_t workerTask_ = nullptr;
     TtsEngine *tts_ = nullptr;
     std::string pendingSpeakText_;
+    bool pendingSpeakIsError_ = false;
     QueueHandle_t eventQueue_ = nullptr;
     std::vector<HistoryTurn> history_;
 };

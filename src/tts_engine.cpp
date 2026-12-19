@@ -679,20 +679,47 @@ void TtsEngine::clearStop() {
 
 std::string TtsEngine::prepareLocalChineseText(const std::string &in) {
     std::string s = in;
+    replaceAll(s, "API Key", "接口密钥");
+    replaceAll(s, "API", "接口");
+    replaceAll(s, "STT", "语音识别");
+    replaceAll(s, "LLM", "大模型");
+    replaceAll(s, "INMP441", "麦克风模块");
+    replaceAll(s, "PSRAM", "内存");
     replaceAll(s, "AI", "人工智能");
     replaceAll(s, "Wi-Fi", "无线网");
     replaceAll(s, "WiFi", "无线网");
+    replaceAll(s, ".env", "配置文件");
+    replaceAll(s, "HTTP", "");
     replaceAll(s, "℃", "摄氏度");
     replaceAll(s, "°C", "摄氏度");
     replaceAll(s, "%", "百分之");
     replaceAll(s, "+", "加");
     replaceAll(s, "=", "等于");
+    replaceAll(s, "(", "，");
+    replaceAll(s, ")", "");
     replaceAll(s, "*", "");
     replaceAll(s, "#", "");
     replaceAll(s, "`", "");
     replaceAll(s, "\n", "，");
     replaceAll(s, "\r", "");
     return s;
+}
+
+bool TtsEngine::speakLocalAlert(const std::string &text,
+                                TtsTextDeltaCallback deltaCb, void *deltaCtx) {
+    if (text.empty() || !settings_.ttsEnabled || audioOut_ == nullptr || !audioOut_->isReady() ||
+        stopRequested_) {
+        return false;
+    }
+    audioOut_->clearStop();
+    std::string err;
+    if (isLocalReady()) {
+        return speakLocal(text, err, deltaCb, deltaCtx);
+    }
+    if (isConfigured()) {
+        return speak(text, err, deltaCb, deltaCtx);
+    }
+    return false;
 }
 
 bool TtsEngine::speak(const std::string &text, std::string &outErr,

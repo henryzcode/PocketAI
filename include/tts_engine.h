@@ -21,6 +21,8 @@ class TtsEngine {
     bool isCloudConfigured() const;
     bool speak(const std::string &text, std::string &outErr,
                TtsTextDeltaCallback deltaCb = nullptr, void *deltaCtx = nullptr);
+    bool speakLocalAlert(const std::string &text,
+                         TtsTextDeltaCallback deltaCb = nullptr, void *deltaCtx = nullptr);
 
     void requestStop();
     void clearStop();

@@ -561,14 +561,15 @@ bool VoiceChat::startProcessing() {
     return true;
 }
 
-bool VoiceChat::startSpeakText(const std::string &text) {
-    if (workerTask_ == nullptr || processing_ || text.empty() ||
-        tts_ == nullptr || !tts_->isConfigured()) {
+bool VoiceChat::startSpeakText(const std::string &text, bool isError) {
+    if (workerTask_ == nullptr || processing_ || text.empty() || tts_ == nullptr ||
+        (!tts_->isConfigured() && !(isError && tts_->isLocalReady()))) {
         return false;
     }
     abortRequested_ = false;
     tts_->clearStop();
     pendingSpeakText_ = text;
+    pendingSpeakIsError_ = isError;
     workerMode_ = WorkerMode::SPEAK_ONLY;
     processing_ = true;
     xTaskNotifyGive(workerTask_);
@@ -595,20 +596,22 @@ void VoiceChat::runWorkerLoop() {
 }
 
 void VoiceChat::runSpeakOnly() {
-    speakReplyIfReady(pendingSpeakText_, true);
+    speakReplyIfReady(pendingSpeakText_, true, pendingSpeakIsError_);
     pendingSpeakText_.clear();
+    pendingSpeakIsError_ = false;
     if (!abortRequested_) {
         postEvent(ChatEventType::DONE);
     }
     processing_ = false;
 }
 
-void VoiceChat::speakReplyIfReady(const std::string &text, bool syncText) {
+void VoiceChat::speakReplyIfReady(const std::string &text, bool syncText, bool isError) {
     if (abortRequested_ || text.empty()) {
         return;
     }
-    if (tts_ == nullptr || !tts_->isConfigured()) {
-        if (syncText && !settings_.llmStream) {
+    if (tts_ == nullptr || (!isError && !tts_->isConfigured()) ||
+        (isError && !tts_->isLocalReady() && !tts_->isConfigured())) {
+        if (syncText && (isError || !settings_.llmStream)) {
             postEvent(ChatEventType::ASSISTANT_MESSAGE, text);
         }
         return;
@@ -627,13 +630,18 @@ void VoiceChat::speakReplyIfReady(const std::string &text, bool syncText) {
         }
     };
 
-    postEvent(ChatEventType::STATUS, "播报中...");
+    postEvent(ChatEventType::STATUS, isError ? "报错中..." : "播报中...");
     playbackActive_ = true;
     std::string ttsErr;
-    const bool ok = tts_->speak(
-        text, ttsErr,
-        syncText ? static_cast<TtsTextDeltaCallback>(onDelta) : nullptr,
-        syncText ? &syncCtx : nullptr);
+    const bool ok = isError
+                        ? tts_->speakLocalAlert(
+                              text,
+                              syncText ? static_cast<TtsTextDeltaCallback>(onDelta) : nullptr,
+                              syncText ? &syncCtx : nullptr)
+                        : tts_->speak(
+                              text, ttsErr,
+                              syncText ? static_cast<TtsTextDeltaCallback>(onDelta) : nullptr,
+                              syncText ? &syncCtx : nullptr);
 
     if (!ok && !abortRequested_) {
         if (!ttsErr.empty()) {
@@ -647,6 +655,11 @@ void VoiceChat::speakReplyIfReady(const std::string &text, bool syncText) {
         vTaskDelay(pdMS_TO_TICKS(80));
     }
     playbackActive_ = false;
+}
+
+void VoiceChat::reportError(const std::string &msg) {
+    Serial.printf("[ERROR] %s\n", msg.c_str());
+    speakReplyIfReady(msg, true, true);
 }
 
 bool VoiceChat::pollEvent(ChatEvent &out) {
@@ -699,14 +712,14 @@ void VoiceChat::runWorker() {
     }
 
     if (!hasApiConfig()) {
-        postEvent(ChatEventType::ASSISTANT_MESSAGE, "请先在 .env 中填写 WiFi 和 API Key");
+        reportError("请先在配置文件中填写无线网和接口密钥");
         postEvent(ChatEventType::DONE);
         processing_ = false;
         return;
     }
 
     if (!isWiFiConnected()) {
-        postEvent(ChatEventType::ASSISTANT_MESSAGE, "Wi-Fi 未连接，请检查 .env 网络配置");
+        reportError("网络未连接，请检查无线网络配置");
         postEvent(ChatEventType::DONE);
         processing_ = false;
         return;
@@ -719,7 +732,7 @@ void VoiceChat::runWorker() {
         std::string reply;
         if (!queryLLMDirectAudio(userText, reply, errMsg)) {
             if (reply.empty()) {
-                postEvent(ChatEventType::ASSISTANT_MESSAGE, errMsg.empty() ? "AI 响应失败" : errMsg);
+                reportError(errMsg.empty() ? "大模型响应失败，请稍后再试" : errMsg);
             }
         } else {
             Serial.printf("[DirectAudio] U=\"%s\" | AI=\"%s\"\n", userText.c_str(), reply.c_str());
@@ -750,7 +763,7 @@ void VoiceChat::runWorker() {
             Serial.printf("[STT] (%lu ms) %s\n",
                           static_cast<unsigned long>(millis() - tStt), userText.c_str());
         } else if (userText.empty()) {
-            postEvent(ChatEventType::ASSISTANT_MESSAGE, errMsg.empty() ? "语音识别失败" : errMsg);
+            reportError(errMsg.empty() ? "语音识别失败，请再说一次" : errMsg);
             postEvent(ChatEventType::DONE);
             processing_ = false;
             return;
@@ -765,7 +778,7 @@ void VoiceChat::runWorker() {
     }
 
     if (userText.empty()) {
-        postEvent(ChatEventType::ASSISTANT_MESSAGE, "没听清，请再说一次");
+        reportError("没听清，请再说一次");
         postEvent(ChatEventType::DONE);
         processing_ = false;
         return;
@@ -781,7 +794,7 @@ void VoiceChat::runWorker() {
             return;
         }
         if (reply.empty()) {
-            postEvent(ChatEventType::ASSISTANT_MESSAGE, errMsg.empty() ? "AI 响应失败" : errMsg);
+            reportError(errMsg.empty() ? "大模型响应失败，请稍后再试" : errMsg);
         }
         postEvent(ChatEventType::DONE);
         processing_ = false;
@@ -950,7 +963,7 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
 
     if (!begun) {
         heap_caps_free(body);
-        outErr = "无法连接 STT 服务";
+        outErr = "无法连接语音识别服务";
         return false;
     }
 
@@ -965,7 +978,7 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
     if (code <= 0) {
         Serial.printf("[STT] HTTP error: %s\n", http.errorToString(code).c_str());
         http.end();
-        outErr = "STT 网络超时";
+        outErr = "语音识别网络超时，请再说一次";
         return false;
     }
 
@@ -974,13 +987,13 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
 
     if (code < 200 || code >= 300) {
         Serial.printf("[STT] HTTP %d: %s\n", code, resp.c_str());
-        outErr = "STT 接口错误 (" + std::to_string(code) + ")";
+        outErr = "语音识别接口错误，错误码 " + std::to_string(code);
         return false;
     }
 
     cJSON *root = cJSON_Parse(resp.c_str());
     if (root == nullptr) {
-        outErr = "STT 返回解析失败";
+        outErr = "语音识别结果解析失败";
         return false;
     }
 
@@ -1229,7 +1242,7 @@ bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamCon
         begun = http.begin(plainClient, SECRET_LLM_API_URL);
     }
     if (!begun) {
-        outErr = "无法连接 LLM 服务";
+        outErr = "无法连接大模型服务";
         return false;
     }
 
@@ -1248,7 +1261,7 @@ bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamCon
     if (code <= 0) {
         Serial.printf("[LLM] HTTP error: %s\n", http.errorToString(code).c_str());
         http.end();
-        outErr = "LLM 网络超时";
+        outErr = "大模型网络超时，请稍后再试";
         return false;
     }
 
@@ -1256,7 +1269,7 @@ bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamCon
         const String resp = http.getString();
         Serial.printf("[LLM] HTTP %d: %s\n", code, resp.c_str());
         http.end();
-        outErr = "LLM 接口错误 (" + std::to_string(code) + ")";
+        outErr = "大模型接口错误，错误码 " + std::to_string(code);
         return false;
     }
 
@@ -1291,7 +1304,7 @@ bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamCon
     }
 
     if (!ok) {
-        outErr = "LLM 返回为空";
+        outErr = "抱歉，没有收到大模型回复";
     }
     return ok;
 }
