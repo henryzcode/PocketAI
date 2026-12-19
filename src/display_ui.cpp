@@ -231,6 +231,7 @@ void DisplayUI::showError(const char *line1, const char *line2) {
 void DisplayUI::setFaceMode(FaceMode mode) {
     if (faceMode_ != mode) {
         faceMode_ = mode;
+        dirty_ = true;
         if (mode != FaceMode::NEUTRAL) {
             targetLookX_ = 0;
             targetLookY_ = 0;
@@ -240,7 +241,11 @@ void DisplayUI::setFaceMode(FaceMode mode) {
 }
 
 void DisplayUI::setStatus(const std::string &status) {
-    statusText_ = sanitizeForFont(status);
+    const std::string clean = sanitizeForFont(status);
+    if (statusText_ != clean) {
+        statusText_ = clean;
+        dirty_ = true;
+    }
     faceVisible_ = true;
 }
 
@@ -347,7 +352,29 @@ void DisplayUI::tickAnimation(uint32_t nowMs) {
     }
     lastAnimMs_ = nowMs;
     stepAnimation();
-    renderFrame();
+
+    const bool blink = animTick_ < blinkUntilTick_;
+    int animX = 0;
+    int animY = 0;
+    if (faceMode_ == FaceMode::SPEAKING) {
+        static constexpr int kSpeakWave[12] = {0, 1, 2, 3, 2, 1, 0, -1, -2, -3, -2, -1};
+        animY = kSpeakWave[animTick_ % 12];
+    } else if (faceMode_ == FaceMode::THINKING) {
+        static constexpr int kThinkWave[12] = {0, 1, 2, 2, 1, 0, -1, -2, -2, -1, 0, 0};
+        animX = kThinkWave[(animTick_ / 2) % 12];
+    }
+
+    const bool eyeChanged =
+        (faceMode_ != lastDrawnMode_) || (curLookX_ != lastDrawnLookX_) ||
+        (curLookY_ != lastDrawnLookY_) || (curEyeH_ != lastDrawnEyeH_) ||
+        (blink != lastDrawnBlink_) || (animX != lastDrawnAnimX_) ||
+        (animY != lastDrawnAnimY_);
+
+    if (eyeChanged) {
+        renderFrame();
+    } else if (dirty_) {
+        renderSubtitleOnly();
+    }
 }
 
 void DisplayUI::stepAnimation() {
@@ -456,6 +483,14 @@ void DisplayUI::renderFrame() {
     const int rightX = leftX + EYE_W + EYE_GAP;
     const int eyeY = baseY + (EYE_H - curEyeH_) / 2 + curLookY_ + animY;
     const int radius = std::min(EYE_RADIUS, curEyeH_ / 2);
+
+    lastDrawnMode_ = faceMode_;
+    lastDrawnLookX_ = curLookX_;
+    lastDrawnLookY_ = curLookY_;
+    lastDrawnEyeH_ = curEyeH_;
+    lastDrawnBlink_ = blink;
+    lastDrawnAnimX_ = animX;
+    lastDrawnAnimY_ = animY;
 
     g.fillRoundRect(leftX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);
     g.fillRoundRect(rightX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);

@@ -13,13 +13,17 @@
   },
   "wake": {
     "model_partition": "model",
-    "wakenet_mode": 95,
+    "wakenet_mode": 90,
     "wakenet_threshold": 0.0,
-    "custom_wake_threshold": 0.2,
-    "custom_wake_duration_ms": 3000,
+    "custom_wake_threshold": 0.15,
+    "custom_wake_duration_ms": 6000,
     "phrases": [
       { "id": 1, "pinyin": "xiao zhi xiao zhi", "display": "小智小智" },
-      { "id": 2, "pinyin": "ni hao xiao zhi", "display": "你好小智" }
+      { "id": 2, "pinyin": "ni hao xiao zhi", "display": "你好小智" },
+      { "id": 3, "pinyin": "xiao zhi tong xue", "display": "小智同学" },
+      { "id": 4, "pinyin": "xiao zi xiao zi", "display": "小智小智" },
+      { "id": 5, "pinyin": "xiao zi tong xue", "display": "小智同学" },
+      { "id": 6, "pinyin": "ni hao xiao zi", "display": "你好小智" }
     ]
   },
   "vad": {

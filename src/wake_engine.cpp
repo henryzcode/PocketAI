@@ -310,6 +310,9 @@ void WakeEngine::runFeedLoop() {
 }
 
 void WakeEngine::runDetectLoop() {
+    uint32_t mnFramesSinceClean = 0;
+    uint32_t mnSilenceFrames = 0;
+
     while (running_) {
         if (vadResetPending_) {
             vadResetPending_ = false;
@@ -329,33 +332,57 @@ void WakeEngine::runDetectLoop() {
         }
 
         if (!wakeEnabled_) {
+            mnFramesSinceClean = 0;
+            mnSilenceFrames = 0;
             continue;
         }
 
         if (mnCleanPending_ && multinet_ != nullptr && mnData_ != nullptr) {
             multinet_->clean(mnData_);
             mnCleanPending_ = false;
+            mnFramesSinceClean = 0;
+            mnSilenceFrames = 0;
         }
 
         if (res->wakeup_state == WAKENET_DETECTED) {
             const char *matched = (res->wakenet_model_index == 2 && wnWord2_[0]) ? wnWord2_ : wnWord1_;
             if (multinet_ != nullptr && mnData_ != nullptr) {
                 multinet_->clean(mnData_);
+                mnFramesSinceClean = 0;
+                mnSilenceFrames = 0;
             }
             emitWake(matched, "WakeNet9", 1.0f, res->data_volume);
             continue;
         }
 
         if (multinet_ != nullptr && mnData_ != nullptr && res->data != nullptr) {
+            if (res->vad_state == VAD_SILENCE) {
+                ++mnSilenceFrames;
+                // Proactively reset MultiNet7 during clean silence gaps (~1 s quiet after >=1.5 s window)
+                // so a wake phrase never straddles an ESP_MN_STATE_TIMEOUT boundary and gets clipped
+                if (mnFramesSinceClean >= 48 && mnSilenceFrames >= 32) {
+                    multinet_->clean(mnData_);
+                    mnFramesSinceClean = 0;
+                    mnSilenceFrames = 0;
+                }
+            } else {
+                mnSilenceFrames = 0;
+            }
+
+            ++mnFramesSinceClean;
             esp_mn_state_t mnState = multinet_->detect(mnData_, res->data);
             if (mnState == ESP_MN_STATE_DETECTED) {
                 esp_mn_results_t *mnRes = multinet_->get_results(mnData_);
                 int cmdId = (mnRes && mnRes->num > 0) ? mnRes->command_id[0] : 0;
                 float prob = (mnRes && mnRes->num > 0) ? mnRes->prob[0] : 0.0f;
                 multinet_->clean(mnData_);
+                mnFramesSinceClean = 0;
+                mnSilenceFrames = 0;
                 emitWake(lookupPhraseDisplay(cmdId), "MultiNet7", prob, res->data_volume);
             } else if (mnState == ESP_MN_STATE_TIMEOUT) {
                 multinet_->clean(mnData_);
+                mnFramesSinceClean = 0;
+                mnSilenceFrames = 0;
             }
             // Yield 1 ms after MultiNet7 inference so Core 1 UI loop() is never starved during TTS
             vTaskDelay(pdMS_TO_TICKS(1));

@@ -68,5 +68,13 @@ class DisplayUI {
     int targetLookY_ = 0;
     int curEyeH_ = 4;
 
+    FaceMode lastDrawnMode_ = FaceMode::NEUTRAL;
+    int lastDrawnLookX_ = 999;
+    int lastDrawnLookY_ = 999;
+    int lastDrawnEyeH_ = -1;
+    bool lastDrawnBlink_ = false;
+    int lastDrawnAnimX_ = 999;
+    int lastDrawnAnimY_ = 999;
+
     bool faceVisible_ = false;
 };
