@@ -38,6 +38,8 @@ class DisplayUI {
     void renderFrame();
 
   private:
+    void drawSubtitleStrip();
+    void renderSubtitleOnly();
     std::vector<std::string> wrapUtf8(const std::string &text, int maxWidthPx);
     uint32_t nextRandom();
     void stepAnimation();
@@ -50,6 +52,8 @@ class DisplayUI {
     bool streaming_ = false;
     std::string streamQueue_;
     uint32_t lastCharMs_ = 0;
+    uint32_t lastRenderMs_ = 0;
+    bool dirty_ = false;
 
     // RoboEyes-inspired animation state (reference: pocket_oled_display.cc)
     uint32_t lastAnimMs_ = 0;

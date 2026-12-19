@@ -140,6 +140,7 @@ bool AudioOutput::playPcmBuffer(const int16_t *samples, size_t count,
         vTaskPrioritySet(nullptr, 5);
     }
 
+    constexpr size_t DMA_LATENCY_SAMPLES = 8 * 384;  // Matches dma_desc_num * dma_frame_num
     const size_t fadeSamples = (sampleRate_ * 5) / 1000;
     int16_t chunkBuf[256];
     size_t pos = 0;
@@ -195,11 +196,36 @@ bool AudioOutput::playPcmBuffer(const int16_t *samples, size_t count,
         pos += bytesWritten / sizeof(int16_t);
 
         if (progressCb != nullptr && !stopRequested_) {
-            progressCb(pos, count, cbCtx);
+            const size_t audible = (pos > DMA_LATENCY_SAMPLES) ? (pos - DMA_LATENCY_SAMPLES) : 0;
+            progressCb(audible, count, cbCtx);
         }
     }
 
-    writeSilenceMs(interrupted ? 20 : 40);
+    if (interrupted) {
+        writeSilenceMs(20);
+    } else {
+        // Drain the queued DMA pipeline with silence while smoothly advancing audible progress to 100%
+        int16_t zeros[256] = {0};
+        const size_t drainTarget = (count < DMA_LATENCY_SAMPLES) ? count : DMA_LATENCY_SAMPLES;
+        size_t drained = 0;
+        while (drained < drainTarget && !stopRequested_) {
+            size_t chunk = drainTarget - drained;
+            if (chunk > 256) chunk = 256;
+            size_t bw = 0;
+            i2s_channel_write(txHandle_, zeros, chunk * sizeof(int16_t), &bw, pdMS_TO_TICKS(200));
+            drained += chunk;
+            if (progressCb != nullptr && !stopRequested_) {
+                size_t audible = (pos > DMA_LATENCY_SAMPLES) ? (pos - DMA_LATENCY_SAMPLES + drained) : drained;
+                if (audible > count) audible = count;
+                progressCb(audible, count, cbCtx);
+            }
+        }
+        if (stopRequested_) {
+            interrupted = true;
+        }
+        writeSilenceMs(20);
+    }
+
     if (prevPrio < 5) {
         vTaskPrioritySet(nullptr, prevPrio);
     }

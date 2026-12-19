@@ -1,5 +1,6 @@
 #include "display_ui.h"
 #include "pins.h"
+#include <Arduino.h>
 #include <LovyanGFX.hpp>
 #include <algorithm>
 
@@ -73,7 +74,7 @@ constexpr uint16_t COL_WHITE = 0xFFFF;
 constexpr uint16_t COL_MUTED = 0xAD55;
 
 // 240x240 layout: upper 182 px animated robot eyes, lower 58 px clean subtitle/status
-constexpr uint32_t ANIM_PERIOD_MS = 50;  // 20 fps smooth eye animation
+constexpr uint32_t ANIM_PERIOD_MS = 66;  // 15 fps smooth eye animation with low SPI overhead
 constexpr int FACE_H              = 182;
 constexpr int EYE_W               = 74;
 constexpr int EYE_H               = 72;
@@ -290,10 +291,14 @@ void DisplayUI::tickStream(uint32_t nowMs, uint32_t charDelayMs) {
     }
 
     if (charDelayMs == 0) {
+        const bool firstPaint = !hasSubtitle_;
         subtitleText_ += streamQueue_;
         streamQueue_.clear();
         hasSubtitle_ = !subtitleText_.empty();
-        renderFrame();
+        dirty_ = true;
+        if (firstPaint || nowMs - lastRenderMs_ >= 25) {
+            renderSubtitleOnly();
+        }
         return;
     }
 
@@ -309,7 +314,10 @@ void DisplayUI::tickStream(uint32_t nowMs, uint32_t charDelayMs) {
     subtitleText_.append(streamQueue_, 0, len);
     streamQueue_.erase(0, len);
     hasSubtitle_ = !subtitleText_.empty();
-    renderFrame();
+    dirty_ = true;
+    if (nowMs - lastRenderMs_ >= 25) {
+        renderSubtitleOnly();
+    }
 }
 
 void DisplayUI::finishAssistantStream() {
@@ -317,7 +325,10 @@ void DisplayUI::finishAssistantStream() {
         subtitleText_ += streamQueue_;
         streamQueue_.clear();
         hasSubtitle_ = !subtitleText_.empty();
-        renderFrame();
+        dirty_ = true;
+    }
+    if (dirty_ && faceVisible_) {
+        renderSubtitleOnly();
     }
     streaming_ = false;
 }
@@ -417,6 +428,8 @@ std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWid
 
 void DisplayUI::renderFrame() {
     faceVisible_ = true;
+    dirty_ = false;
+    lastRenderMs_ = millis();
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
@@ -473,26 +486,52 @@ void DisplayUI::renderFrame() {
     }
 
     // 2. Bottom clean subtitle / status strip (pure black background, centered white text)
-    const std::string &displayStr = hasSubtitle_ ? subtitleText_ : statusText_;
-    if (!displayStr.empty()) {
-        g.setFont(&fonts::efontCN_16);
-        g.setTextSize(1.0f);
-        g.setTextColor(hasSubtitle_ ? COL_WHITE : COL_MUTED, COL_BG);
-        g.setTextDatum(top_center);
-
-        auto lines = wrapUtf8(displayStr, SUBTITLE_MAX_W);
-        // Keep the latest 2 lines visible so long replies scroll smoothly while speaking
-        const size_t startLine = (lines.size() > 2) ? (lines.size() - 2) : 0;
-        const size_t shown = lines.size() - startLine;
-        const int startY = (shown == 1) ? (SUBTITLE_TOP + 12) : SUBTITLE_TOP;
-
-        for (size_t i = 0; i < shown; ++i) {
-            g.drawString(lines[startLine + i].c_str(), pins::LCD_WIDTH / 2,
-                         startY + static_cast<int>(i) * SUBTITLE_LINE_H);
-        }
-    }
+    drawSubtitleStrip();
 
     if (spriteReady) {
         canvas.pushSprite(0, 0);
+    }
+}
+
+void DisplayUI::drawSubtitleStrip() {
+    lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
+                                     : static_cast<lgfx::LovyanGFX &>(tft);
+    constexpr int stripTop = SUBTITLE_TOP - 4;
+    g.fillRect(0, stripTop, pins::LCD_WIDTH, pins::LCD_HEIGHT - stripTop, COL_BG);
+
+    const std::string &displayStr = hasSubtitle_ ? subtitleText_ : statusText_;
+    if (displayStr.empty()) {
+        return;
+    }
+
+    g.setFont(&fonts::efontCN_16);
+    g.setTextSize(1.0f);
+    g.setTextColor(hasSubtitle_ ? COL_WHITE : COL_MUTED, COL_BG);
+    g.setTextDatum(top_center);
+
+    auto lines = wrapUtf8(displayStr, SUBTITLE_MAX_W);
+    // Keep the latest 2 lines visible so long replies scroll smoothly while speaking
+    const size_t startLine = (lines.size() > 2) ? (lines.size() - 2) : 0;
+    const size_t shown = lines.size() - startLine;
+    const int startY = (shown == 1) ? (SUBTITLE_TOP + 12) : SUBTITLE_TOP;
+
+    for (size_t i = 0; i < shown; ++i) {
+        g.drawString(lines[startLine + i].c_str(), pins::LCD_WIDTH / 2,
+                     startY + static_cast<int>(i) * SUBTITLE_LINE_H);
+    }
+}
+
+void DisplayUI::renderSubtitleOnly() {
+    faceVisible_ = true;
+    dirty_ = false;
+    lastRenderMs_ = millis();
+
+    drawSubtitleStrip();
+
+    if (spriteReady) {
+        constexpr int stripTop = SUBTITLE_TOP - 4;
+        tft.setClipRect(0, stripTop, pins::LCD_WIDTH, pins::LCD_HEIGHT - stripTop);
+        canvas.pushSprite(0, 0);
+        tft.clearClipRect();
     }
 }

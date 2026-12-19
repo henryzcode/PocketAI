@@ -644,7 +644,7 @@ void VoiceChat::speakReplyIfReady(const std::string &text, bool syncText) {
         }
     }
     if (!abortRequested_) {
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(80));
     }
     playbackActive_ = false;
 }

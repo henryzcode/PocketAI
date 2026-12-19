@@ -25,6 +25,8 @@ VoiceChat voiceChat;
 
 AppState appState = AppState::IDLE;
 bool workerDone = false;
+bool ttsSyncActive = false;
+uint32_t ttsFirstDeltaMs = 0;
 uint32_t idleClearSubtitleAtMs = 0;
 
 constexpr uint32_t SUBTITLE_IDLE_HOLD_MS = 3000;
@@ -57,6 +59,8 @@ bool startsWith(const char *str, const char *prefix) {
 
 void enterIdle(bool holdSubtitle = false) {
     appState = AppState::IDLE;
+    ttsSyncActive = false;
+    ttsFirstDeltaMs = 0;
     ui.setStatus(idleHeaderStatus());
     if (holdSubtitle) {
         const FaceMode cur = ui.faceMode();
@@ -76,6 +80,8 @@ void enterIdle(bool holdSubtitle = false) {
 
 void enterListening() {
     appState = AppState::LISTENING;
+    ttsSyncActive = false;
+    ttsFirstDeltaMs = 0;
     idleClearSubtitleAtMs = 0;
     wakeEngine.setWakeWordEnabled(false);
     ui.setFaceMode(FaceMode::LISTENING);
@@ -95,6 +101,9 @@ void enterListening() {
 }  // namespace
 
 void setup() {
+    // Keep Core 1 UI loop() above sr_detect (prio 1) so subtitles & eyes stay strictly in sync with TTS
+    vTaskPrioritySet(nullptr, 2);
+
     Serial.begin(115200);
     delay(400);
 
@@ -143,6 +152,8 @@ void setup() {
         wakeEngine.setWakeWordEnabled(false);
         appState = AppState::PROCESSING;
         workerDone = false;
+        ttsSyncActive = true;
+        ttsFirstDeltaMs = 0;
         ui.setFaceMode(FaceMode::SPEAKING);
         ui.setStatus("播报中...");
         ui.startAssistantStream();
@@ -231,6 +242,8 @@ void loop() {
                 case ChatEventType::STATUS:
                     ui.setStatus(evt.text);
                     if (startsWith(evt.text, "播报")) {
+                        ttsSyncActive = true;
+                        ttsFirstDeltaMs = 0;
                         ui.setFaceMode(FaceMode::SPEAKING);
                         ui.startAssistantStream();
                     } else if (startsWith(evt.text, "思考") || startsWith(evt.text, "识别")) {
@@ -242,6 +255,11 @@ void loop() {
                     ui.setSubtitle(evt.text);
                     break;
                 case ChatEventType::ASSISTANT_DELTA:
+                    if (ttsSyncActive && ttsFirstDeltaMs == 0) {
+                        ttsFirstDeltaMs = now;
+                        Serial.printf("[UI-SYNC] First delta at %lu ms\n",
+                                      static_cast<unsigned long>(now));
+                    }
                     ui.setFaceMode(FaceMode::SPEAKING);
                     ui.appendAssistantStream(evt.text);
                     break;
@@ -260,9 +278,14 @@ void loop() {
             }
         }
 
-        const uint32_t charDelay = voiceChat.isPlaybackActive() ? 0 : settings.streamCharDelayMs;
+        const uint32_t charDelay =
+            (ttsSyncActive || voiceChat.isPlaybackActive()) ? 0 : settings.streamCharDelayMs;
         ui.tickStream(now, charDelay);
         if (workerDone && !ui.hasPendingStream()) {
+            if (ttsSyncActive && ttsFirstDeltaMs != 0) {
+                Serial.printf("[UI-SYNC] Stream finished span=%lu ms\n",
+                              static_cast<unsigned long>(now - ttsFirstDeltaMs));
+            }
             ui.finishAssistantStream();
             enterIdle(true);
         }

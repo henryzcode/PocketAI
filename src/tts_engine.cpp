@@ -391,46 +391,106 @@ size_t utf8CharLen(unsigned char c) {
     return 1;
 }
 
-// Emits UTF-8 characters slightly ahead of I2S playback so text smoothly leads the voice
+uint32_t decodeUtf8Cp(const std::string &s, size_t pos, size_t len) {
+    const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+    if (len == 1) return c0;
+    if (len == 2) return ((c0 & 0x1F) << 6) | (static_cast<unsigned char>(s[pos + 1]) & 0x3F);
+    if (len == 3) {
+        return ((c0 & 0x0F) << 12) |
+               ((static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6) |
+               (static_cast<unsigned char>(s[pos + 2]) & 0x3F);
+    }
+    if (len == 4) {
+        return ((c0 & 0x07) << 18) |
+               ((static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12) |
+               ((static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6) |
+               (static_cast<unsigned char>(s[pos + 3]) & 0x3F);
+    }
+    return 0;
+}
+
+uint32_t estimateCharWeight(const std::string &s, size_t pos, size_t len, uint32_t cp) {
+    if (cp == 'A' && pos + 1 < s.size() && s[pos + 1] == 'I') return 20;
+    if (cp == 'I' && pos > 0 && s[pos - 1] == 'A') return 20;
+    if (cp == 0x2103) return 30;  // ℃ -> 摄氏度
+    if (cp == '%') return 30;     // % -> 百分之
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') return 2;
+    if (cp == 0xFF0C || cp == 0x3001 || cp == ',' || cp == 0xFF1B || cp == ';' ||
+        cp == 0xFF1A || cp == ':') {
+        return 14;  // Pause punctuation
+    }
+    if (cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == '.' || cp == '!' ||
+        cp == '?' || cp == 0x2026) {
+        return 18;  // Sentence-ending punctuation
+    }
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return 10;  // CJK syllable
+    if ((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
+        return 8;
+    }
+    return (len > 1) ? 8 : 4;
+}
+
+// Emits UTF-8 characters strictly synchronized 1:1 with real audible I2S playback progress
 class SyncTextEmitter {
   public:
     SyncTextEmitter(const std::string &text, uint32_t sampleRate,
                     TtsTextDeltaCallback cb, void *ctx)
         : text_(text), cb_(cb), ctx_(ctx), sampleRate_(sampleRate > 0 ? sampleRate : 16000) {
         size_t pos = 0;
+        uint32_t acc = 0;
         while (pos < text_.size()) {
             size_t len = utf8CharLen(static_cast<unsigned char>(text_[pos]));
             if (pos + len > text_.size()) len = text_.size() - pos;
+            const uint32_t cp = decodeUtf8Cp(text_, pos, len);
+            const uint32_t w = estimateCharWeight(text_, pos, len, cp);
+            charStartsWeight_.push_back(acc);
+            acc += w;
             pos += len;
             charEnds_.push_back(pos);
         }
+        totalWeight_ = (acc > 0) ? acc : 1;
     }
 
-    static void onProgress(size_t playedSamples, size_t totalSamples, void *ctx) {
-        static_cast<SyncTextEmitter *>(ctx)->updateByRatio(playedSamples, totalSamples);
+    static void onProgress(size_t audibleSamples, size_t totalSamples, void *ctx) {
+        static_cast<SyncTextEmitter *>(ctx)->updateByRatio(audibleSamples, totalSamples);
     }
 
-    // For known-length cloud buffers: reveal text at ~1.8x voice speed
-    void updateByRatio(size_t playedSamples, size_t totalSamples) {
+    // Maps real audible audio progress [0..totalSamples] onto syllable-weighted char positions
+    void updateByRatio(size_t audibleSamples, size_t totalSamples) {
         if (cb_ == nullptr || charEnds_.empty() || totalSamples == 0) {
             return;
         }
-        size_t target = 1 + (playedSamples * charEnds_.size() * 18) / (totalSamples * 10);
-        if (target > charEnds_.size()) {
-            target = charEnds_.size();
+        const uint64_t curWeight =
+            (static_cast<uint64_t>(audibleSamples) * totalWeight_) / totalSamples;
+        // Slight +5 (~0.5 char) lead so each character renders right as its syllable starts
+        const uint64_t leadWeight = curWeight + 5;
+        size_t target = emittedChars_;
+        while (target < charEnds_.size() && charStartsWeight_[target] <= leadWeight) {
+            ++target;
+        }
+        if (target == 0) {
+            target = 1;
         }
         emitUpTo(target);
     }
 
-    // For continuous local streaming: reveal text at ~75 ms/char (starts simultaneously and leads voice)
-    void updateByElapsedSamples(size_t playedSamples) {
+    // Maps real-time audible local ESP-TTS samples using hardware-calibrated ms-per-weight table
+    void updateByAudibleSamples(size_t audibleSamples, unsigned int speed) {
         if (cb_ == nullptr || charEnds_.empty()) {
             return;
         }
-        const uint32_t playedMs = static_cast<uint32_t>((playedSamples * 1000ULL) / sampleRate_);
-        size_t target = 1 + (playedMs / 75);
-        if (target > charEnds_.size()) {
-            target = charEnds_.size();
+        // Calibrated against Xiaole 16 kHz output (speed 3 measured 25.8-26.4 ms/weight)
+        static constexpr uint32_t kTenthMsPerWeight[6] = {380, 330, 290, 260, 220, 190};
+        const unsigned int idx = (speed > 5) ? 5 : speed;
+        const uint64_t audibleTenthMs = (static_cast<uint64_t>(audibleSamples) * 10000ULL) / sampleRate_;
+        const uint64_t curWeight = audibleTenthMs / kTenthMsPerWeight[idx];
+        const uint64_t leadWeight = curWeight + 5;
+        size_t target = emittedChars_;
+        while (target < charEnds_.size() && charStartsWeight_[target] <= leadWeight) {
+            ++target;
+        }
+        if (target == 0) {
+            target = 1;
         }
         emitUpTo(target);
     }
@@ -459,6 +519,8 @@ class SyncTextEmitter {
     void *ctx_ = nullptr;
     uint32_t sampleRate_ = 16000;
     std::vector<size_t> charEnds_;
+    std::vector<uint32_t> charStartsWeight_;
+    uint32_t totalWeight_ = 1;
     size_t emittedChars_ = 0;
 };
 
@@ -683,7 +745,7 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
 
     audioOut_->setSampleRate(localSampleRate_);
 
-    // Single continuous parse avoids long artificial pauses at commas/periods
+    // Single continuous parse avoids artificial pauses between punctuation clauses
     if (!esp_tts_parse_chinese(localTts_, clean.c_str())) {
         outErr = "本地语音文本解析失败";
         return false;
@@ -692,23 +754,23 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
     unsigned int speed = static_cast<unsigned int>(
         settings_.ttsLocalSpeed < 0 ? 0 : (settings_.ttsLocalSpeed > 5 ? 5 : settings_.ttsLocalSpeed));
 
+    constexpr size_t DMA_LATENCY_SAMPLES = 8 * 384;  // Matches AudioOutput DMA queue (192 ms @ 16 kHz)
     SyncTextEmitter emitter(text, localSampleRate_, deltaCb, deltaCtx);
     const uint32_t t0 = millis();
-    size_t totalSamples = 0;
+    size_t writtenSamples = 0;
     bool interrupted = false;
-
-    // Emit initial character and give Core 1 DisplayUI ~20 ms to paint the bubble simultaneously with first audio
-    if (deltaCb != nullptr) {
-        emitter.updateByElapsedSamples(0);
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
 
     const UBaseType_t prevPrio = uxTaskPriorityGet(nullptr);
     if (prevPrio < 5) {
         vTaskPrioritySet(nullptr, 5);
     }
 
-    while (true) {
+    // Emit initial character right as first audio begins streaming
+    if (deltaCb != nullptr) {
+        emitter.updateByAudibleSamples(0, speed);
+    }
+
+    while (!interrupted) {
         if (stopRequested_) {
             interrupted = true;
             break;
@@ -718,15 +780,56 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
         if (pcm == nullptr || len <= 0) {
             break;
         }
-        audioOut_->writePcm16(pcm, static_cast<size_t>(len), 500);
-        totalSamples += static_cast<size_t>(len);
-        if (!stopRequested_) {
-            emitter.updateByElapsedSamples(totalSamples);
+
+        size_t offset = 0;
+        while (offset < static_cast<size_t>(len)) {
+            if (stopRequested_) {
+                interrupted = true;
+                break;
+            }
+            size_t slice = static_cast<size_t>(len) - offset;
+            if (slice > 256) slice = 256;
+            const size_t wrote = audioOut_->writePcm16(pcm + offset, slice, 300);
+            offset += slice;
+            writtenSamples += wrote;
+            if (!stopRequested_ && deltaCb != nullptr) {
+                const size_t audible = (writtenSamples > DMA_LATENCY_SAMPLES)
+                                           ? (writtenSamples - DMA_LATENCY_SAMPLES)
+                                           : 0;
+                emitter.updateByAudibleSamples(audible, speed);
+            }
         }
     }
 
     esp_tts_stream_reset(localTts_);
-    audioOut_->writeSilenceMs(interrupted ? 20 : 40);
+
+    if (interrupted) {
+        audioOut_->writeSilenceMs(20);
+    } else {
+        // Drain the DMA queue smoothly so final characters appear right as the last syllable plays
+        int16_t zeros[256] = {0};
+        const size_t drainTarget = (writtenSamples < DMA_LATENCY_SAMPLES)
+                                       ? writtenSamples
+                                       : DMA_LATENCY_SAMPLES;
+        size_t drained = 0;
+        while (drained < drainTarget && !stopRequested_) {
+            size_t slice = drainTarget - drained;
+            if (slice > 256) slice = 256;
+            audioOut_->writePcm16(zeros, slice, 200);
+            drained += slice;
+            if (!stopRequested_ && deltaCb != nullptr) {
+                size_t audible = (writtenSamples > DMA_LATENCY_SAMPLES)
+                                     ? (writtenSamples - DMA_LATENCY_SAMPLES + drained)
+                                     : drained;
+                if (audible > writtenSamples) audible = writtenSamples;
+                emitter.updateByAudibleSamples(audible, speed);
+            }
+        }
+        if (stopRequested_) {
+            interrupted = true;
+        }
+        audioOut_->writeSilenceMs(20);
+    }
 
     if (prevPrio < 5) {
         vTaskPrioritySet(nullptr, prevPrio);
@@ -737,12 +840,12 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
         return false;
     }
     emitter.flushRemaining();
-    const uint32_t audioMs = static_cast<uint32_t>((totalSamples * 1000ULL) / localSampleRate_);
+    const uint32_t audioMs = static_cast<uint32_t>((writtenSamples * 1000ULL) / localSampleRate_);
     Serial.printf("[TTS] Local played %lu ms audio (%lu ms wall, %lu Hz)\n",
                   static_cast<unsigned long>(audioMs),
                   static_cast<unsigned long>(millis() - t0),
                   static_cast<unsigned long>(localSampleRate_));
-    return totalSamples > 0;
+    return writtenSamples > 0;
 }
 
 bool TtsEngine::speakGemini(const std::string &text, std::string &outErr,

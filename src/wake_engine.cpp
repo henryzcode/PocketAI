@@ -136,7 +136,7 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
     BaseType_t okFeed = xTaskCreatePinnedToCore(
         feedTaskEntry, "sr_feed", 4096, this, 5, &feedTask_, 0);
     BaseType_t okDetect = xTaskCreatePinnedToCore(
-        detectTaskEntry, "sr_detect", 10240, this, 5, &detectTask_, 1);
+        detectTaskEntry, "sr_detect", 10240, this, 1, &detectTask_, 1);
 
     if (okFeed != pdPASS || okDetect != pdPASS) {
         end();
@@ -357,6 +357,8 @@ void WakeEngine::runDetectLoop() {
             } else if (mnState == ESP_MN_STATE_TIMEOUT) {
                 multinet_->clean(mnData_);
             }
+            // Yield 1 ms after MultiNet7 inference so Core 1 UI loop() is never starved during TTS
+            vTaskDelay(pdMS_TO_TICKS(1));
         }
     }
 }
