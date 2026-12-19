@@ -45,6 +45,12 @@ bool AppSettings::load() {
     const cJSON *lcd = cJSON_GetObjectItemCaseSensitive(root, "lcd");
     lcdBrightness = static_cast<uint8_t>(getInt(lcd, "brightness", lcdBrightness));
     lcdRotation = static_cast<uint8_t>(getInt(lcd, "rotation", lcdRotation));
+    const int sleepMs = getInt(lcd, "sleep_timeout_ms", static_cast<int>(lcdSleepTimeoutMs));
+    lcdSleepTimeoutMs = (sleepMs <= 0) ? 0U : static_cast<uint32_t>(sleepMs);
+    int fadeMs = getInt(lcd, "fade_out_ms", static_cast<int>(lcdFadeOutMs));
+    if (fadeMs < 0) fadeMs = 0;
+    if (fadeMs > 5000) fadeMs = 5000;
+    lcdFadeOutMs = static_cast<uint32_t>(fadeMs);
 
     const cJSON *audio = cJSON_GetObjectItemCaseSensitive(root, "audio");
     sampleRate = static_cast<uint32_t>(getInt(audio, "sample_rate", sampleRate));
@@ -125,6 +131,9 @@ bool AppSettings::load() {
     maxHistoryTurns = getInt(chat, "max_history_turns", maxHistoryTurns);
     maxUiMessages = getInt(chat, "max_ui_messages", maxUiMessages);
     sttLanguage = getString(chat, "stt_language", sttLanguage);
+    stt429Fallback = getBool(chat, "stt_429_fallback", stt429Fallback);
+    const int sttCooldown = getInt(chat, "stt_fallback_cooldown_ms", static_cast<int>(sttFallbackCooldownMs));
+    sttFallbackCooldownMs = (sttCooldown <= 0) ? 0U : static_cast<uint32_t>(sttCooldown);
     liveSttEnabled = getBool(chat, "live_stt_enabled", liveSttEnabled);
     liveSttIntervalMs = static_cast<uint32_t>(getInt(chat, "live_stt_interval_ms", liveSttIntervalMs));
     directAudio = getBool(chat, "direct_audio", directAudio);

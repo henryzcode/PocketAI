@@ -174,6 +174,10 @@ std::string sanitizeForFont(const std::string &text) {
 }  // namespace
 
 void DisplayUI::begin(uint8_t brightness, uint8_t rotation) {
+    baseBrightness_ = brightness;
+    curBrightness_ = brightness;
+    screenSleeping_ = false;
+
     tft.init();
     tft.setRotation(rotation);
     tft.setBrightness(brightness);
@@ -188,6 +192,47 @@ void DisplayUI::begin(uint8_t brightness, uint8_t rotation) {
     }
     tft.setFont(&fonts::efontCN_16);
     tft.setTextSize(1.0f);
+}
+
+void DisplayUI::setBacklight(uint8_t level) {
+    if (screenSleeping_) {
+        return;
+    }
+    if (curBrightness_ != level) {
+        curBrightness_ = level;
+        tft.setBrightness(level);
+    }
+}
+
+void DisplayUI::sleepScreen() {
+    if (screenSleeping_) {
+        return;
+    }
+    curBrightness_ = 0;
+    tft.setBrightness(0);
+    tft.writeCommand(0x28);  // ST7789 DISPOFF
+    tft.sleep();             // ST7789 SLPIN (0x10)
+    screenSleeping_ = true;
+}
+
+void DisplayUI::wakeScreen() {
+    if (screenSleeping_) {
+        tft.wakeup();  // ST7789 SLPOUT (0x11); backlight remains 0 until frame is drawn
+        delay(10);     // Allow ST7789 charge pump to stabilize cleanly
+        screenSleeping_ = false;
+        blinkUntilTick_ = 0;
+        curLookX_ = 0;
+        curLookY_ = 0;
+        curEyeH_ = (faceMode_ == FaceMode::LISTENING) ? (EYE_H + 8) : EYE_H;
+        lastDrawnEyeH_ = -1;
+        dirty_ = true;
+        renderFrame();
+        tft.writeCommand(0x29);  // ST7789 DISPON
+    }
+    if (curBrightness_ != baseBrightness_) {
+        curBrightness_ = baseBrightness_;
+        tft.setBrightness(baseBrightness_);
+    }
 }
 
 void DisplayUI::showBoot(const char *text) {
@@ -344,7 +389,7 @@ uint32_t DisplayUI::nextRandom() {
 }
 
 void DisplayUI::tickAnimation(uint32_t nowMs) {
-    if (!faceVisible_) {
+    if (!faceVisible_ || screenSleeping_) {
         return;
     }
     if (nowMs - lastAnimMs_ < ANIM_PERIOD_MS) {
@@ -454,6 +499,9 @@ std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWid
 }
 
 void DisplayUI::renderFrame() {
+    if (screenSleeping_) {
+        return;
+    }
     faceVisible_ = true;
     dirty_ = false;
     lastRenderMs_ = millis();
@@ -557,6 +605,9 @@ void DisplayUI::drawSubtitleStrip() {
 }
 
 void DisplayUI::renderSubtitleOnly() {
+    if (screenSleeping_) {
+        return;
+    }
     faceVisible_ = true;
     dirty_ = false;
     lastRenderMs_ = millis();

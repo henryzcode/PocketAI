@@ -1,7 +1,9 @@
 {
   "lcd": {
     "brightness": 200,
-    "rotation": 0
+    "rotation": 0,
+    "sleep_timeout_ms": 30000,
+    "fade_out_ms": 800
   },
   "audio": {
     "sample_rate": 16000,
@@ -64,6 +66,8 @@
     "max_history_turns": 6,
     "max_ui_messages": 12,
     "stt_language": "zh",
+    "stt_429_fallback": true,
+    "stt_fallback_cooldown_ms": 600000,
     "live_stt_enabled": true,
     "live_stt_interval_ms": 1600,
     "direct_audio": false,

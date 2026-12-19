@@ -14,6 +14,8 @@ struct AppSettings {
     // LCD
     uint8_t lcdBrightness = 200;
     uint8_t lcdRotation = 0;
+    uint32_t lcdSleepTimeoutMs = 30000;
+    uint32_t lcdFadeOutMs = 800;
 
     // Audio
     uint32_t sampleRate = 16000;
@@ -69,6 +71,8 @@ struct AppSettings {
     int maxHistoryTurns = 6;
     int maxUiMessages = 12;
     std::string sttLanguage = "zh";
+    bool stt429Fallback = true;
+    uint32_t sttFallbackCooldownMs = 600000;
     bool liveSttEnabled = true;
     uint32_t liveSttIntervalMs = 900;
     bool directAudio = false;

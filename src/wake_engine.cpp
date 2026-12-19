@@ -132,6 +132,9 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
     wakeEnabled_ = true;
     mnCleanPending_ = false;
     vadResetPending_ = false;
+    detectCore_ = 1;
+    detectExitRequested_ = false;
+    detectExited_ = false;
 
     BaseType_t okFeed = xTaskCreatePinnedToCore(
         feedTaskEntry, "sr_feed", 4096, this, 5, &feedTask_, 0);
@@ -235,6 +238,57 @@ bool WakeEngine::pollWakeEvent(WakeEvent &out) {
     return xQueueReceive(wakeQueue_, &out, 0) == pdTRUE;
 }
 
+bool WakeEngine::waitWakeEvent(WakeEvent &out, uint32_t timeoutMs) {
+    if (wakeQueue_ == nullptr) {
+        return false;
+    }
+    const TickType_t ticks =
+        (timeoutMs == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeoutMs);
+    return xQueueReceive(wakeQueue_, &out, ticks) == pdTRUE;
+}
+
+bool WakeEngine::setDetectCore(BaseType_t targetCore) {
+    if (!running_ || (targetCore != 0 && targetCore != 1)) {
+        return false;
+    }
+    if (detectCore_ == targetCore && detectTask_ != nullptr) {
+        return true;
+    }
+
+    if (detectTask_ != nullptr) {
+        detectExited_ = false;
+        detectExitRequested_ = true;
+        const uint32_t t0 = millis();
+        while (!detectExited_ && (millis() - t0) < 500) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        if (!detectExited_) {
+            detectExitRequested_ = false;
+            Serial.println("[WakeEngine] Timed out migrating sr_detect");
+            return false;
+        }
+        // Let the previous core's IDLE task reclaim the deleted task stack/TCB cleanly
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    detectExitRequested_ = false;
+    detectExited_ = false;
+    // On Core 0 (sleep listening): prio 2 stays below afe (4) & sr_feed (5)
+    // On Core 1 (active UI): prio 1 stays below loop() (2)
+    const UBaseType_t prio = (targetCore == 0) ? 2 : 1;
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        detectTaskEntry, "sr_detect", 10240, this, prio, &detectTask_, targetCore);
+    if (ok != pdPASS || detectTask_ == nullptr) {
+        Serial.printf("[WakeEngine] Failed to spawn sr_detect on Core %d\n",
+                      static_cast<int>(targetCore));
+        return false;
+    }
+    detectCore_ = targetCore;
+    Serial.printf("[WakeEngine] sr_detect -> Core %d (Core %d idle/sleep ready)\n",
+                  static_cast<int>(targetCore), static_cast<int>(1 - targetCore));
+    return true;
+}
+
 void WakeEngine::setWakeWordEnabled(bool enabled) {
     if (afeData_ == nullptr || afeHandle_ == nullptr || enabled == wakeEnabled_) {
         return;
@@ -313,7 +367,7 @@ void WakeEngine::runDetectLoop() {
     uint32_t mnFramesSinceClean = 0;
     uint32_t mnSilenceFrames = 0;
 
-    while (running_) {
+    while (running_ && !detectExitRequested_) {
         if (vadResetPending_) {
             vadResetPending_ = false;
             if (afeHandle_->reset_vad != nullptr) {
@@ -384,8 +438,11 @@ void WakeEngine::runDetectLoop() {
                 mnFramesSinceClean = 0;
                 mnSilenceFrames = 0;
             }
-            // Yield 1 ms after MultiNet7 inference so Core 1 UI loop() is never starved during TTS
+            // Yield 1 ms after MultiNet7 inference so UI / IDLE task is never starved
             vTaskDelay(pdMS_TO_TICKS(1));
         }
     }
+
+    detectTask_ = nullptr;
+    detectExited_ = true;
 }

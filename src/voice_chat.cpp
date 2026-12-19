@@ -197,11 +197,47 @@ bool VoiceChat::isWiFiConnected() const {
     return WiFi.status() == WL_CONNECTED;
 }
 
+bool VoiceChat::hasLocalSttConfig() const {
+    return isNonEmpty(SECRET_LOCAL_STT_API_URL);
+}
+
+bool VoiceChat::isSttRateLimited(uint32_t nowMs) {
+    if (!settings_.stt429Fallback || !sttRateLimited_) {
+        return false;
+    }
+    if (settings_.sttFallbackCooldownMs > 0 &&
+        static_cast<int32_t>(nowMs - sttFallbackUntilMs_) >= 0) {
+        sttRateLimited_ = false;
+        Serial.println("[STT] 429 cooldown expired, resuming primary STT");
+        return false;
+    }
+    return true;
+}
+
+void VoiceChat::markSttRateLimited(uint32_t nowMs) {
+    if (!settings_.stt429Fallback) {
+        return;
+    }
+    const bool alreadyLimited = sttRateLimited_;
+    sttRateLimited_ = true;
+    sttFallbackUntilMs_ = nowMs + settings_.sttFallbackCooldownMs;
+    if (!alreadyLimited) {
+        if (hasLocalSttConfig()) {
+            Serial.printf("[STT] HTTP 429 -> switching to LOCAL_STT (%s), live_stt paused (%lu s)\n",
+                          SECRET_LOCAL_STT_API_URL,
+                          static_cast<unsigned long>(settings_.sttFallbackCooldownMs / 1000));
+        } else {
+            Serial.printf("[STT] HTTP 429 -> switching to Direct Audio LLM, live_stt paused (%lu s)\n",
+                          static_cast<unsigned long>(settings_.sttFallbackCooldownMs / 1000));
+        }
+    }
+}
+
 bool VoiceChat::hasApiConfig() const {
     if (!isNonEmpty(SECRET_WIFI_SSID) || !isNonEmpty(SECRET_LLM_API_KEY)) {
         return false;
     }
-    if (!settings_.directAudio && !isNonEmpty(SECRET_STT_API_KEY)) {
+    if (!settings_.directAudio && !isNonEmpty(SECRET_STT_API_KEY) && !hasLocalSttConfig()) {
         return false;
     }
     return true;
@@ -470,6 +506,10 @@ void VoiceChat::tickListening(uint32_t nowMs) {
     if (!recording_ || !speechConfirmed_ || !settings_.liveSttEnabled || settings_.directAudio) {
         return;
     }
+    // Pause Live STT during HTTP 429 fallback cooldown to stop multiplying STT requests
+    if (isSttRateLimited(nowMs)) {
+        return;
+    }
     if (liveSttBusy_ || !isWiFiConnected() || !isNonEmpty(SECRET_STT_API_KEY)) {
         return;
     }
@@ -512,9 +552,10 @@ void VoiceChat::runLiveStt() {
     const size_t snap = liveSnapSamples_;
     std::string text;
     std::string err;
+    int httpCode = 0;
     const uint32_t t0 = millis();
 
-    if (transcribeSlice(snap, text, err)) {
+    if (transcribeSlice(snap, text, err, false, &httpCode)) {
         text = trimWhitespace(text);
         if (myEpoch == recordingEpoch_ && !text.empty() && !isHallucination(text)) {
             liveTranscript_ = text;
@@ -697,6 +738,33 @@ void VoiceChat::postDeltaChunked(const std::string &chunk) {
     }
 }
 
+void VoiceChat::runDirectAudioTurn(const char *fallbackErrMsg) {
+    postEvent(ChatEventType::STATUS, "思考中...");
+    std::string userText;
+    std::string reply;
+    std::string errMsg;
+    if (!queryLLMDirectAudio(userText, reply, errMsg)) {
+        if (!abortRequested_ && reply.empty()) {
+            if (fallbackErrMsg && fallbackErrMsg[0] != '\0') {
+                reportError(fallbackErrMsg);
+            } else {
+                reportError(errMsg.empty() ? "大模型响应失败，请稍后再试" : errMsg);
+            }
+        }
+    } else if (!abortRequested_) {
+        Serial.printf("[DirectAudio] U=\"%s\" | AI=\"%s\"\n", userText.c_str(), reply.c_str());
+        if (!settings_.llmStream && (tts_ == nullptr || !tts_->isConfigured())) {
+            if (!userText.empty()) postEvent(ChatEventType::USER_MESSAGE, userText);
+            postEvent(ChatEventType::ASSISTANT_MESSAGE, reply.empty() ? "收到" : reply);
+        }
+        speakReplyIfReady(reply.empty() ? "收到" : reply, true);
+    }
+    if (!abortRequested_) {
+        postEvent(ChatEventType::DONE);
+    }
+    processing_ = false;
+}
+
 void VoiceChat::runWorker() {
     const uint32_t recMs = static_cast<uint32_t>((recordedSamples_ * 1000ULL) / settings_.sampleRate);
     Serial.printf("[VAD] Done | floor=%.1f dB | peak=%.1f dB | rec=%lu ms\n",
@@ -725,28 +793,16 @@ void VoiceChat::runWorker() {
         return;
     }
 
-    std::string errMsg;
-    if (settings_.directAudio) {
-        postEvent(ChatEventType::STATUS, "思考中...");
-        std::string userText;
-        std::string reply;
-        if (!queryLLMDirectAudio(userText, reply, errMsg)) {
-            if (reply.empty()) {
-                reportError(errMsg.empty() ? "大模型响应失败，请稍后再试" : errMsg);
-            }
-        } else {
-            Serial.printf("[DirectAudio] U=\"%s\" | AI=\"%s\"\n", userText.c_str(), reply.c_str());
-            if (!settings_.llmStream && (tts_ == nullptr || !tts_->isConfigured())) {
-                if (!userText.empty()) postEvent(ChatEventType::USER_MESSAGE, userText);
-                postEvent(ChatEventType::ASSISTANT_MESSAGE, reply.empty() ? "收到" : reply);
-            }
-            speakReplyIfReady(reply.empty() ? "收到" : reply, true);
-        }
-        postEvent(ChatEventType::DONE);
-        processing_ = false;
+    const bool sttLimited = isSttRateLimited(millis());
+    const bool useLocalDirectly =
+        hasLocalSttConfig() && (sttLimited || !isNonEmpty(SECRET_STT_API_KEY));
+
+    if (settings_.directAudio || (sttLimited && !hasLocalSttConfig())) {
+        runDirectAudioTurn(sttLimited ? "语音识别请求超限，请稍后再试" : nullptr);
         return;
     }
 
+    std::string errMsg;
     const size_t totalSamples = recordedSamples_;
     const size_t freshThreshold = (settings_.sampleRate * 250) / 1000;
     std::string userText = liveTranscript_;
@@ -755,13 +811,51 @@ void VoiceChat::runWorker() {
         postEvent(ChatEventType::STATUS, "识别中...");
         const uint32_t tStt = millis();
         std::string finalText;
-        if (transcribeSlice(totalSamples, finalText, errMsg)) {
+        int httpCode = 0;
+
+        if (useLocalDirectly) {
+            if (transcribeSlice(totalSamples, finalText, errMsg, true, &httpCode)) {
+                finalText = trimWhitespace(finalText);
+                if (!finalText.empty() && !isHallucination(finalText)) {
+                    userText = finalText;
+                }
+                Serial.printf("[LocalSTT] (%lu ms) %s\n",
+                              static_cast<unsigned long>(millis() - tStt), userText.c_str());
+            } else if (userText.empty()) {
+                // Local LAN STT server offline/unreachable -> cascade seamlessly to Direct Audio
+                Serial.println("[LocalSTT] Unreachable, cascading to Direct Audio LLM");
+                runDirectAudioTurn("本地语音识别未连接，请稍后再试");
+                return;
+            }
+        } else if (transcribeSlice(totalSamples, finalText, errMsg, false, &httpCode)) {
             finalText = trimWhitespace(finalText);
             if (!finalText.empty() && !isHallucination(finalText)) {
                 userText = finalText;
             }
             Serial.printf("[STT] (%lu ms) %s\n",
                           static_cast<unsigned long>(millis() - tStt), userText.c_str());
+        } else if (httpCode == 429 && settings_.stt429Fallback) {
+            // Immediate same-turn recovery from HTTP 429: try LOCAL_STT first, then Direct Audio
+            if (hasLocalSttConfig()) {
+                std::string localErr;
+                int localCode = 0;
+                const uint32_t tLocal = millis();
+                if (transcribeSlice(totalSamples, finalText, localErr, true, &localCode)) {
+                    finalText = trimWhitespace(finalText);
+                    if (!finalText.empty() && !isHallucination(finalText)) {
+                        userText = finalText;
+                    }
+                    Serial.printf("[LocalSTT-429] (%lu ms) %s\n",
+                                  static_cast<unsigned long>(millis() - tLocal), userText.c_str());
+                } else {
+                    Serial.println("[LocalSTT-429] Failed, cascading to Direct Audio LLM");
+                    runDirectAudioTurn("语音识别请求超限，且本地识别未连接");
+                    return;
+                }
+            } else {
+                runDirectAudioTurn("语音识别请求超限，请稍后再试");
+                return;
+            }
         } else if (userText.empty()) {
             reportError(errMsg.empty() ? "语音识别失败，请再说一次" : errMsg);
             postEvent(ChatEventType::DONE);
@@ -902,7 +996,21 @@ uint8_t *VoiceChat::buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint3
     return wav;
 }
 
-bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr) {
+bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr,
+                                bool useLocalEndpoint, int *outHttpCode) {
+    if (outHttpCode != nullptr) {
+        *outHttpCode = 0;
+    }
+    const char *sttUrl = useLocalEndpoint ? SECRET_LOCAL_STT_API_URL : SECRET_STT_API_URL;
+    const char *sttKey = useLocalEndpoint ? SECRET_LOCAL_STT_API_KEY : SECRET_STT_API_KEY;
+    const char *sttModel = useLocalEndpoint
+                               ? (isNonEmpty(SECRET_LOCAL_STT_MODEL) ? SECRET_LOCAL_STT_MODEL : "whisper-1")
+                               : SECRET_STT_MODEL;
+    if (!isNonEmpty(sttUrl)) {
+        outErr = "未配置语音识别接口地址";
+        return false;
+    }
+
     size_t wavBytes = 0;
     uint32_t wavRate = 16000;
     uint8_t *wav = buildWavPsram(sampleCount, wavBytes, wavRate);
@@ -915,7 +1023,7 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
     std::string head;
     head += "--" + boundary + "\r\n";
     head += "Content-Disposition: form-data; name=\"model\"\r\n\r\n";
-    head += std::string(SECRET_STT_MODEL) + "\r\n";
+    head += std::string(sttModel) + "\r\n";
     if (!settings_.sttLanguage.empty()) {
         head += "--" + boundary + "\r\n";
         head += "Content-Disposition: form-data; name=\"language\"\r\n\r\n";
@@ -952,13 +1060,13 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
     WiFiClient plainClient;
     WiFiClientSecure tlsClient;
     bool begun = false;
-    if (isHttps(SECRET_STT_API_URL)) {
+    if (isHttps(sttUrl)) {
         tlsClient.setInsecure();
         tlsClient.setTimeout(settings_.httpTimeoutMs);
         tlsClient.setHandshakeTimeout(12);
-        begun = http.begin(tlsClient, SECRET_STT_API_URL);
+        begun = http.begin(tlsClient, sttUrl);
     } else {
-        begun = http.begin(plainClient, SECRET_STT_API_URL);
+        begun = http.begin(plainClient, sttUrl);
     }
 
     if (!begun) {
@@ -967,16 +1075,23 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
         return false;
     }
 
-    http.setConnectTimeout(10000);
+    http.setConnectTimeout(useLocalEndpoint ? 4000 : 10000);
     http.setTimeout(settings_.httpTimeoutMs);
-    http.addHeader("Authorization", String("Bearer ") + SECRET_STT_API_KEY);
+    if (isNonEmpty(sttKey)) {
+        http.addHeader("Authorization", String("Bearer ") + sttKey);
+    }
     http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary.c_str());
 
     const int code = http.POST(body, totalLen);
     heap_caps_free(body);
+    if (outHttpCode != nullptr) {
+        *outHttpCode = code;
+    }
 
     if (code <= 0) {
-        Serial.printf("[STT] HTTP error: %s\n", http.errorToString(code).c_str());
+        Serial.printf("[%s] HTTP error: %s\n",
+                      useLocalEndpoint ? "LocalSTT" : "STT",
+                      http.errorToString(code).c_str());
         http.end();
         outErr = "语音识别网络超时，请再说一次";
         return false;
@@ -986,7 +1101,11 @@ bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::s
     http.end();
 
     if (code < 200 || code >= 300) {
-        Serial.printf("[STT] HTTP %d: %s\n", code, resp.c_str());
+        Serial.printf("[%s] HTTP %d: %s\n",
+                      useLocalEndpoint ? "LocalSTT" : "STT", code, resp.c_str());
+        if (!useLocalEndpoint && code == 429) {
+            markSttRateLimited(millis());
+        }
         outErr = "语音识别接口错误，错误码 " + std::to_string(code);
         return false;
     }

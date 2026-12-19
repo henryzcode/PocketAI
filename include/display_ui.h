@@ -37,6 +37,11 @@ class DisplayUI {
     void tickAnimation(uint32_t nowMs);
     void renderFrame();
 
+    void setBacklight(uint8_t level);
+    void sleepScreen();
+    void wakeScreen();
+    bool isScreenSleeping() const { return screenSleeping_; }
+
   private:
     void drawSubtitleStrip();
     void renderSubtitleOnly();
@@ -77,4 +82,7 @@ class DisplayUI {
     int lastDrawnAnimY_ = 999;
 
     bool faceVisible_ = false;
+    uint8_t baseBrightness_ = 200;
+    uint8_t curBrightness_ = 200;
+    bool screenSleeping_ = false;
 };

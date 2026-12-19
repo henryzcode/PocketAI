@@ -6,11 +6,14 @@
 #include "voice_chat.h"
 #include "wake_engine.h"
 #include <Arduino.h>
+#include <WiFi.h>
 
 namespace {
 
 enum class AppState : uint8_t {
     IDLE,
+    DIMMING,
+    SLEEPING,
     LISTENING,
     PROCESSING,
 };
@@ -28,6 +31,8 @@ bool workerDone = false;
 bool ttsSyncActive = false;
 uint32_t ttsFirstDeltaMs = 0;
 uint32_t idleClearSubtitleAtMs = 0;
+uint32_t idleSinceMs = 0;
+uint32_t dimStartMs = 0;
 
 constexpr uint32_t SUBTITLE_IDLE_HOLD_MS = 3000;
 
@@ -69,6 +74,8 @@ void enterIdle(bool holdSubtitle = false) {
     appState = AppState::IDLE;
     ttsSyncActive = false;
     ttsFirstDeltaMs = 0;
+    idleSinceMs = millis();
+    ui.wakeScreen();
     ui.setStatus(idleHeaderStatus());
     if (holdSubtitle) {
         const FaceMode cur = ui.faceMode();
@@ -95,6 +102,7 @@ void enterListening() {
     ui.setFaceMode(FaceMode::LISTENING);
     ui.setStatus("请说话");
     ui.clearSubtitle();
+    ui.wakeScreen();
     if (settings.ttsWakeChime && audioOut.isReady()) {
         voiceChat.setPlaybackActive(true);
         audioOut.clearStop();
@@ -104,6 +112,33 @@ void enterListening() {
     }
     wakeEngine.resetVad();
     voiceChat.startRecording();
+}
+
+void enterSleep() {
+    ui.sleepScreen();
+    // Move sr_detect to Core 0 so Core 0 runs the entire wake pipeline while Core 1 halts in WAITI sleep
+    wakeEngine.setDetectCore(0);
+    if (WiFi.getMode() != WIFI_OFF) {
+        WiFi.setSleep(true);
+    }
+    appState = AppState::SLEEPING;
+    Serial.println("[POWER] Screen OFF | Core 1 entering sleep (Core 0 listening)");
+}
+
+void exitSleepAndListen() {
+    const uint32_t t0 = millis();
+    // Light up the screen immediately on wake before migrating detection back to Core 1
+    ui.setFaceMode(FaceMode::LISTENING);
+    ui.setStatus("请说话");
+    ui.clearSubtitle();
+    ui.wakeScreen();
+    if (WiFi.getMode() != WIFI_OFF) {
+        WiFi.setSleep(false);
+    }
+    wakeEngine.setDetectCore(1);
+    Serial.printf("[POWER] Screen ON | Core 1 resumed (%lu ms)\n",
+                  static_cast<unsigned long>(millis() - t0));
+    enterListening();
 }
 
 }  // namespace
@@ -189,14 +224,29 @@ void setup() {
         ui.setStatus(idleHeaderStatus());
         ui.setSubtitle(bootSpoken);
         appState = AppState::IDLE;
-        idleClearSubtitleAtMs = millis() + SUBTITLE_IDLE_HOLD_MS;
+        idleSinceMs = millis();
+        idleClearSubtitleAtMs = idleSinceMs + SUBTITLE_IDLE_HOLD_MS;
     }
 
-    Serial.println("[READY] PocketAI RoboEyes UI ready");
+    Serial.printf("[READY] PocketAI RoboEyes UI ready | auto-sleep=%lu ms (fade=%lu ms)\n",
+                  static_cast<unsigned long>(settings.lcdSleepTimeoutMs),
+                  static_cast<unsigned long>(settings.lcdFadeOutMs));
 }
 
 void loop() {
     const uint32_t now = millis();
+
+    if (appState == AppState::SLEEPING) {
+        // Core 1 blocks indefinitely on wakeQueue_ (0 runnable tasks -> hardware WAITI sleep)
+        // while Core 0 keeps running I2S + ESP-SR WakeNet9/MultiNet7 continuously
+        WakeEvent evt;
+        if (wakeEngine.waitWakeEvent(evt, UINT32_MAX)) {
+            Serial.printf("[WAKE-FROM-SLEEP] word=\"%s\" src=%s conf=%.2f vol=%.1f dBFS\n",
+                          evt.word, evt.source, evt.confidence, evt.dataVolumeDb);
+            exitSleepAndListen();
+        }
+        return;
+    }
 
     if (appState == AppState::IDLE) {
         if (idleClearSubtitleAtMs != 0 && static_cast<int32_t>(now - idleClearSubtitleAtMs) >= 0) {
@@ -211,7 +261,43 @@ void loop() {
             Serial.printf("[WAKE] word=\"%s\" src=%s conf=%.2f vol=%.1f dBFS\n",
                           evt.word, evt.source, evt.confidence, evt.dataVolumeDb);
             enterListening();
+            return;
         }
+
+        if (settings.lcdSleepTimeoutMs > 0 && (now - idleSinceMs) >= settings.lcdSleepTimeoutMs) {
+            idleClearSubtitleAtMs = 0;
+            ui.setFaceMode(FaceMode::SLEEPY);
+            ui.clearSubtitle();
+            ui.renderFrame();
+            if (settings.lcdFadeOutMs == 0) {
+                enterSleep();
+            } else {
+                dimStartMs = now;
+                appState = AppState::DIMMING;
+                Serial.println("[POWER] Dimming screen before sleep...");
+            }
+            return;
+        }
+    } else if (appState == AppState::DIMMING) {
+        WakeEvent evt;
+        if (wakeEngine.pollWakeEvent(evt)) {
+            Serial.printf("[WAKE-MID-DIM] word=\"%s\" src=%s conf=%.2f vol=%.1f dBFS\n",
+                          evt.word, evt.source, evt.confidence, evt.dataVolumeDb);
+            enterListening();
+            return;
+        }
+
+        const uint32_t elapsed = now - dimStartMs;
+        if (elapsed >= settings.lcdFadeOutMs) {
+            enterSleep();
+            return;
+        }
+        const float remain =
+            1.0f - static_cast<float>(elapsed) / static_cast<float>(settings.lcdFadeOutMs);
+        // Quadratic perceptual fade produces smooth LED dimming to the human eye
+        const uint8_t level =
+            static_cast<uint8_t>(settings.lcdBrightness * remain * remain + 0.5f);
+        ui.setBacklight(level);
     } else if (appState == AppState::LISTENING) {
         voiceChat.tickListening(now);
 

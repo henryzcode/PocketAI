@@ -26,6 +26,9 @@ class WakeEngine {
     void end();
 
     bool pollWakeEvent(WakeEvent &out);
+    bool waitWakeEvent(WakeEvent &out, uint32_t timeoutMs = UINT32_MAX);
+    bool setDetectCore(BaseType_t targetCore);
+    BaseType_t detectCore() const { return detectCore_; }
     void setWakeWordEnabled(bool enabled);
     void resetVad();
     void setAudioFrameCallback(AudioFrameCallback cb, void *ctx = nullptr);
@@ -56,6 +59,9 @@ class WakeEngine {
     volatile bool wakeEnabled_ = true;
     volatile bool mnCleanPending_ = false;
     volatile bool vadResetPending_ = false;
+    volatile BaseType_t detectCore_ = 1;
+    volatile bool detectExitRequested_ = false;
+    volatile bool detectExited_ = false;
 
     AudioFrameCallback frameCb_ = nullptr;
     void *frameCbCtx_ = nullptr;

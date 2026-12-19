@@ -83,17 +83,23 @@ class VoiceChat {
     void runLiveStt();
     void runWorkerLoop();
     void runWorker();
+    void runDirectAudioTurn(const char *fallbackErrMsg = nullptr);
     void runSpeakOnly();
     void speakReplyIfReady(const std::string &text, bool syncText, bool isError = false);
     void reportError(const std::string &msg);
     void postEvent(ChatEventType type, const std::string &text = "");
     void postDeltaChunked(const std::string &chunk);
 
+    bool hasLocalSttConfig() const;
+    bool isSttRateLimited(uint32_t nowMs);
+    void markSttRateLimited(uint32_t nowMs);
+
     size_t denoiseFrame(const int16_t *in, size_t samples, int16_t *out, size_t outCap);
     void updateNoiseFloor(float frameDb, vad_state_t vad, bool idleMode);
 
     uint8_t *buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint32_t &outSampleRate) const;
-    bool transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr);
+    bool transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr,
+                         bool useLocalEndpoint = false, int *outHttpCode = nullptr);
     bool queryLLM(const std::string &userText, std::string &outReply, std::string &outErr);
     bool queryLLMDirectAudio(std::string &outUserText, std::string &outReply, std::string &outErr);
     bool executeLlmPost(const char *payload, size_t payloadLen, StreamContext &ctx, std::string &outErr);
@@ -139,8 +145,10 @@ class VoiceChat {
     volatile uint32_t recordStartMs_ = 0;
     volatile uint32_t lastSpeechMs_ = 0;
 
-    // Live STT while speaking
+    // Live STT while speaking & HTTP 429 auto-fallback state
     volatile bool liveSttBusy_ = false;
+    volatile bool sttRateLimited_ = false;
+    volatile uint32_t sttFallbackUntilMs_ = 0;
     volatile uint32_t recordingEpoch_ = 0;
     volatile uint32_t liveSnapEpoch_ = 0;
     volatile size_t liveSnapSamples_ = 0;
