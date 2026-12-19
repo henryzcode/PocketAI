@@ -430,12 +430,41 @@ uint32_t estimateCharWeight(const std::string &s, size_t pos, size_t len, uint32
     return (len > 1) ? 8 : 4;
 }
 
+// Calibrated against Xiaole 16 kHz output (speed 3 measured 25.8-26.4 ms/weight)
+constexpr uint32_t kLocalTenthMsPerWeight[6] = {380, 330, 290, 260, 220, 190};
+
+unsigned int resolveLocalSpeed(int baseSpeed, float speechSpeed) {
+    const int clampedBase = (baseSpeed < 0) ? 0 : (baseSpeed > 5 ? 5 : baseSpeed);
+    if (speechSpeed < 0.5f) speechSpeed = 0.5f;
+    if (speechSpeed > 2.0f) speechSpeed = 2.0f;
+    if (speechSpeed > 0.99f && speechSpeed < 1.01f) {
+        return static_cast<unsigned int>(clampedBase);
+    }
+    const float targetTenthMs =
+        static_cast<float>(kLocalTenthMsPerWeight[clampedBase]) / speechSpeed;
+    unsigned int bestIdx = static_cast<unsigned int>(clampedBase);
+    float bestDiff = 1e9f;
+    for (unsigned int i = 0; i < 6; ++i) {
+        float diff = static_cast<float>(kLocalTenthMsPerWeight[i]) - targetTenthMs;
+        if (diff < 0.0f) diff = -diff;
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
 // Emits UTF-8 characters strictly synchronized 1:1 with real audible I2S playback progress
 class SyncTextEmitter {
   public:
     SyncTextEmitter(const std::string &text, uint32_t sampleRate,
-                    TtsTextDeltaCallback cb, void *ctx)
-        : text_(text), cb_(cb), ctx_(ctx), sampleRate_(sampleRate > 0 ? sampleRate : 16000) {
+                    TtsTextDeltaCallback cb, void *ctx, float textSyncSpeed = 1.0f)
+        : text_(text),
+          cb_(cb),
+          ctx_(ctx),
+          sampleRate_(sampleRate > 0 ? sampleRate : 16000),
+          textSyncSpeed_(textSyncSpeed < 0.5f ? 0.5f : (textSyncSpeed > 2.5f ? 2.5f : textSyncSpeed)) {
         size_t pos = 0;
         uint32_t acc = 0;
         while (pos < text_.size()) {
@@ -460,8 +489,9 @@ class SyncTextEmitter {
         if (cb_ == nullptr || charEnds_.empty() || totalSamples == 0) {
             return;
         }
-        const uint64_t curWeight =
-            (static_cast<uint64_t>(audibleSamples) * totalWeight_) / totalSamples;
+        const uint64_t curWeight = static_cast<uint64_t>(
+            (static_cast<double>(audibleSamples) * static_cast<double>(totalWeight_) * textSyncSpeed_) /
+            static_cast<double>(totalSamples));
         // Slight +5 (~0.5 char) lead so each character renders right as its syllable starts
         const uint64_t leadWeight = curWeight + 5;
         size_t target = emittedChars_;
@@ -479,11 +509,10 @@ class SyncTextEmitter {
         if (cb_ == nullptr || charEnds_.empty()) {
             return;
         }
-        // Calibrated against Xiaole 16 kHz output (speed 3 measured 25.8-26.4 ms/weight)
-        static constexpr uint32_t kTenthMsPerWeight[6] = {380, 330, 290, 260, 220, 190};
         const unsigned int idx = (speed > 5) ? 5 : speed;
         const uint64_t audibleTenthMs = (static_cast<uint64_t>(audibleSamples) * 10000ULL) / sampleRate_;
-        const uint64_t curWeight = audibleTenthMs / kTenthMsPerWeight[idx];
+        const uint64_t curWeight = static_cast<uint64_t>(
+            (static_cast<double>(audibleTenthMs) * textSyncSpeed_) / kLocalTenthMsPerWeight[idx]);
         const uint64_t leadWeight = curWeight + 5;
         size_t target = emittedChars_;
         while (target < charEnds_.size() && charStartsWeight_[target] <= leadWeight) {
@@ -518,6 +547,7 @@ class SyncTextEmitter {
     TtsTextDeltaCallback cb_ = nullptr;
     void *ctx_ = nullptr;
     uint32_t sampleRate_ = 16000;
+    float textSyncSpeed_ = 1.0f;
     std::vector<size_t> charEnds_;
     std::vector<uint32_t> charStartsWeight_;
     uint32_t totalWeight_ = 1;
@@ -539,10 +569,15 @@ bool TtsEngine::begin(AudioOutput &audioOut, const AppSettings &settings) {
         initLocalTts();
     }
 
-    Serial.printf("[TTS] Ready | mode=%s | local=%s | cloud=%s\n",
+    const unsigned int effLocalSpeed =
+        resolveLocalSpeed(settings_.ttsLocalSpeed, settings_.ttsSpeechSpeed);
+    Serial.printf("[TTS] Ready | mode=%s | local=%s | cloud=%s | speed=%.2fx(L%u) | sync=%.2fx\n",
                   settings_.ttsProvider.c_str(),
                   isLocalReady() ? "ON" : "OFF",
-                  isCloudConfigured() ? (useGeminiProvider() ? "Gemini" : "OpenAI") : "OFF");
+                  isCloudConfigured() ? (useGeminiProvider() ? "Gemini" : "OpenAI") : "OFF",
+                  settings_.ttsSpeechSpeed,
+                  effLocalSpeed,
+                  settings_.ttsTextSyncSpeed);
     return true;
 }
 
@@ -778,11 +813,11 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
         return false;
     }
 
-    unsigned int speed = static_cast<unsigned int>(
-        settings_.ttsLocalSpeed < 0 ? 0 : (settings_.ttsLocalSpeed > 5 ? 5 : settings_.ttsLocalSpeed));
+    const unsigned int speed =
+        resolveLocalSpeed(settings_.ttsLocalSpeed, settings_.ttsSpeechSpeed);
 
     constexpr size_t DMA_LATENCY_SAMPLES = 8 * 384;  // Matches AudioOutput DMA queue (192 ms @ 16 kHz)
-    SyncTextEmitter emitter(text, localSampleRate_, deltaCb, deltaCtx);
+    SyncTextEmitter emitter(text, localSampleRate_, deltaCb, deltaCtx, settings_.ttsTextSyncSpeed);
     const uint32_t t0 = millis();
     size_t writtenSamples = 0;
     bool interrupted = false;
@@ -895,7 +930,17 @@ bool TtsEngine::speakGemini(const std::string &text, std::string &outErr,
     cJSON *contentObj = cJSON_CreateObject();
     cJSON *parts = cJSON_AddArrayToObject(contentObj, "parts");
     cJSON *partObj = cJSON_CreateObject();
-    const std::string prompt = settings_.ttsStylePrompt + text;
+    std::string pacingHint;
+    if (settings_.ttsSpeechSpeed >= 1.25f) {
+        pacingHint = "（请用较快语速朗读）";
+    } else if (settings_.ttsSpeechSpeed > 1.05f) {
+        pacingHint = "（请用稍快语速朗读）";
+    } else if (settings_.ttsSpeechSpeed <= 0.75f) {
+        pacingHint = "（请用较慢语速朗读）";
+    } else if (settings_.ttsSpeechSpeed < 0.95f) {
+        pacingHint = "（请用稍慢语速朗读）";
+    }
+    const std::string prompt = settings_.ttsStylePrompt + pacingHint + text;
     cJSON_AddStringToObject(partObj, "text", prompt.c_str());
     cJSON_AddItemToArray(parts, partObj);
     cJSON_AddItemToArray(contents, contentObj);
@@ -992,7 +1037,7 @@ bool TtsEngine::speakGemini(const std::string &text, std::string &outErr,
                   static_cast<unsigned long>(parser.sampleRate()));
 
     audioOut_->setSampleRate(parser.sampleRate());
-    SyncTextEmitter emitter(text, parser.sampleRate(), deltaCb, deltaCtx);
+    SyncTextEmitter emitter(text, parser.sampleRate(), deltaCb, deltaCtx, settings_.ttsTextSyncSpeed);
     const bool finished = audioOut_->playPcmBuffer(
         pcmBuf.data(), pcmBuf.samples(),
         deltaCb ? SyncTextEmitter::onProgress : nullptr,
@@ -1017,6 +1062,7 @@ bool TtsEngine::speakOpenAi(const std::string &text, std::string &outErr,
     cJSON_AddStringToObject(req, "input", text.c_str());
     cJSON_AddStringToObject(req, "voice", voice.c_str());
     cJSON_AddStringToObject(req, "response_format", "pcm");
+    cJSON_AddNumberToObject(req, "speed", settings_.ttsSpeechSpeed);
 
     char *payload = cJSON_PrintUnformatted(req);
     cJSON_Delete(req);
@@ -1144,7 +1190,7 @@ bool TtsEngine::speakOpenAi(const std::string &text, std::string &outErr,
                   static_cast<unsigned long>(playRate));
 
     audioOut_->setSampleRate(playRate);
-    SyncTextEmitter emitter(text, playRate, deltaCb, deltaCtx);
+    SyncTextEmitter emitter(text, playRate, deltaCb, deltaCtx, settings_.ttsTextSyncSpeed);
     const bool finished = audioOut_->playPcmBuffer(
         pcmBuf.data(), pcmBuf.samples(),
         deltaCb ? SyncTextEmitter::onProgress : nullptr,

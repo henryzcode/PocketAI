@@ -51,7 +51,9 @@ struct AppSettings {
     bool ttsEnabled = true;
     std::string ttsProvider = "local";
     std::string ttsLocalPartition = "spiffs";
-    int ttsLocalSpeed = 2;
+    int ttsLocalSpeed = 3;
+    float ttsSpeechSpeed = 1.0f;
+    float ttsTextSyncSpeed = 1.0f;
     int ttsVolume = 70;
     uint32_t ttsSampleRate = 24000;
     std::string ttsModel = "gemini-2.5-flash-preview-tts";

@@ -47,6 +47,8 @@
     "provider": "local",
     "local_partition": "spiffs",
     "local_speed": 3,
+    "speech_speed": 1.0,
+    "text_sync_speed": 1.0,
     "volume": 70,
     "sample_rate": 24000,
     "model": "gemini-2.5-flash-preview-tts",

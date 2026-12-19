@@ -306,8 +306,12 @@ void loop() {
             }
         }
 
-        const uint32_t charDelay =
-            (ttsSyncActive || voiceChat.isPlaybackActive()) ? 0 : settings.streamCharDelayMs;
+        uint32_t charDelay = 0;
+        if (!ttsSyncActive && !voiceChat.isPlaybackActive()) {
+            const float syncScale =
+                (settings.ttsTextSyncSpeed > 0.1f) ? settings.ttsTextSyncSpeed : 1.0f;
+            charDelay = static_cast<uint32_t>(settings.streamCharDelayMs / syncScale + 0.5f);
+        }
         ui.tickStream(now, charDelay);
         if (workerDone && !ui.hasPendingStream()) {
             if (ttsSyncActive && ttsFirstDeltaMs != 0) {

@@ -104,6 +104,12 @@ bool AppSettings::load() {
     ttsProvider = getString(tts, "provider", ttsProvider);
     ttsLocalPartition = getString(tts, "local_partition", ttsLocalPartition);
     ttsLocalSpeed = getInt(tts, "local_speed", ttsLocalSpeed);
+    ttsSpeechSpeed = getFloat(tts, "speech_speed", ttsSpeechSpeed);
+    if (ttsSpeechSpeed < 0.5f) ttsSpeechSpeed = 0.5f;
+    if (ttsSpeechSpeed > 2.0f) ttsSpeechSpeed = 2.0f;
+    ttsTextSyncSpeed = getFloat(tts, "text_sync_speed", ttsTextSyncSpeed);
+    if (ttsTextSyncSpeed < 0.5f) ttsTextSyncSpeed = 0.5f;
+    if (ttsTextSyncSpeed > 2.5f) ttsTextSyncSpeed = 2.5f;
     ttsVolume = getInt(tts, "volume", ttsVolume);
     ttsSampleRate = static_cast<uint32_t>(getInt(tts, "sample_rate", ttsSampleRate));
     ttsModel = getString(tts, "model", ttsModel);
