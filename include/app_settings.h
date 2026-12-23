@@ -89,5 +89,11 @@ struct AppSettings {
     uint32_t wifiTimeoutMs = 8000;
     uint32_t httpTimeoutMs = 20000;
 
+    // Companion Phone Link (PocketLink v1 over Wi-Fi WebSocket + mDNS/UDP)
+    bool companionEnabled = true;
+    uint16_t companionWsPort = 8765;
+    uint16_t companionBeaconPort = 8766;
+    std::string companionMdnsName = "pocketai";
+
     bool load();
 };
