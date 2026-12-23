@@ -62,6 +62,7 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
     afeCfg->wakenet_model_name = wnPrimary;
     afeCfg->wakenet_model_name_2 = wnSecondary;
     afeCfg->wakenet_mode = (settings.wakenetMode == 90) ? DET_MODE_90 : DET_MODE_95;
+    afeCfg->afe_ringbuf_size = 20;
     afeCfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
     afeCfg->afe_perferred_core = 0;
     afeCfg->afe_perferred_priority = 4;
@@ -116,6 +117,8 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
         }
     }
 
+    Serial.printf("[WakeEngine] After AFE IntHeap=%lu B\n",
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     bool hasCnMn = initChineseMultiNet(settings);
     if (!wnWord1_[0] && !hasCnMn) {
         end();
@@ -136,20 +139,23 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
     detectExitRequested_ = false;
     detectExited_ = false;
 
-    BaseType_t okFeed = xTaskCreatePinnedToCore(
-        feedTaskEntry, "sr_feed", 4096, this, 5, &feedTask_, 0);
-    BaseType_t okDetect = xTaskCreatePinnedToCore(
-        detectTaskEntry, "sr_detect", 10240, this, 1, &detectTask_, 1);
+    BaseType_t okFeed = xTaskCreatePinnedToCoreWithCaps(
+        feedTaskEntry, "sr_feed", 4096, this, 5, &feedTask_, 0,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    BaseType_t okDetect = xTaskCreatePinnedToCoreWithCaps(
+        detectTaskEntry, "sr_detect", 10240, this, 1, &detectTask_, 1,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     if (okFeed != pdPASS || okDetect != pdPASS) {
         end();
         return false;
     }
 
-    Serial.printf("[WakeEngine] Ready | WN1=\"%s\" | WN2=\"%s\" | CN_MN=%s\n",
+    Serial.printf("[WakeEngine] Ready | WN1=\"%s\" | WN2=\"%s\" | CN_MN=%s | IntHeap=%lu B\n",
                   wnWord1_[0] ? wnWord1_ : "-",
                   wnWord2_[0] ? wnWord2_ : "-",
-                  hasCnMn ? "ON" : "OFF");
+                  hasCnMn ? "ON" : "OFF",
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     return true;
 }
 
@@ -276,8 +282,9 @@ bool WakeEngine::setDetectCore(BaseType_t targetCore) {
     // On Core 0 (sleep listening): prio 2 stays below afe (4) & sr_feed (5)
     // On Core 1 (active UI): prio 1 stays below loop() (2)
     const UBaseType_t prio = (targetCore == 0) ? 2 : 1;
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        detectTaskEntry, "sr_detect", 10240, this, prio, &detectTask_, targetCore);
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        detectTaskEntry, "sr_detect", 10240, this, prio, &detectTask_, targetCore,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS || detectTask_ == nullptr) {
         Serial.printf("[WakeEngine] Failed to spawn sr_detect on Core %d\n",
                       static_cast<int>(targetCore));
@@ -409,7 +416,7 @@ void WakeEngine::runDetectLoop() {
             continue;
         }
 
-        if (multinet_ != nullptr && mnData_ != nullptr && res->data != nullptr) {
+        if (multinet_ != nullptr && mnData_ != nullptr && res->data != nullptr && !mnPaused_) {
             if (res->vad_state == VAD_SILENCE) {
                 ++mnSilenceFrames;
                 // Proactively reset MultiNet7 during clean silence gaps (~1 s quiet after >=1.5 s window)

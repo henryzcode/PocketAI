@@ -7,6 +7,7 @@
 #include "wake_engine.h"
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 
 namespace {
 
@@ -89,6 +90,7 @@ void enterIdle(bool holdSubtitle = false) {
         idleClearSubtitleAtMs = 0;
         ui.clearSubtitle();
     }
+    wakeEngine.setMultiNetPaused(false);
     wakeEngine.resetVad();
     wakeEngine.setWakeWordEnabled(true);
 }
@@ -165,13 +167,17 @@ void setup() {
         haltWithError("PSRAM 未就绪", "检查 OPI PSRAM 配置");
     }
 
-    // Initialize speaker & offline ESP-TTS early so any subsequent hardware/boot errors can speak aloud
+    // Initialize speaker & offline ESP-TTS BEFORE lowering extmem threshold so ESP-TTS's hot AMR-WB
+    // decoder workspace stays in fast 0-wait-state internal SRAM (prevents I2S underrun/crackling)
     if (settings.ttsEnabled) {
         if (!audioOut.begin(settings.ttsSampleRate, settings.ttsVolume)) {
             Serial.println("[WARN] MAX98357A init failed, continuing without TTS");
         }
     }
     ttsEngine.begin(audioOut, settings);
+
+    // Route general malloc >= 256 B into 8 MB OPI PSRAM so internal DRAM stays abundant for Wi-Fi + TLS
+    heap_caps_malloc_extmem_enable(256);
 
     if (!audioIn.begin(settings.sampleRate, settings.micGainShift, settings.hpfEnabled)) {
         haltWithError("麦克风初始化失败", "检查 INMP441 接线");
@@ -228,9 +234,11 @@ void setup() {
         idleClearSubtitleAtMs = idleSinceMs + SUBTITLE_IDLE_HOLD_MS;
     }
 
-    Serial.printf("[READY] PocketAI RoboEyes UI ready | auto-sleep=%lu ms (fade=%lu ms)\n",
+    Serial.printf("[READY] PocketAI RoboEyes UI ready | auto-sleep=%lu ms (fade=%lu ms) | IntHeap=%lu B (maxBlk=%lu B)\n",
                   static_cast<unsigned long>(settings.lcdSleepTimeoutMs),
-                  static_cast<unsigned long>(settings.lcdFadeOutMs));
+                  static_cast<unsigned long>(settings.lcdFadeOutMs),
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                  static_cast<unsigned long>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 }
 
 void loop() {
@@ -331,6 +339,10 @@ void loop() {
             }
         }
     } else if (appState == AppState::PROCESSING) {
+        // Pause MultiNet7 while audio is actively playing so Core 1 does not saturate the shared
+        // OPI PSRAM / Flash MSPI bus (WakeNet9 "你好小智" still remains active for instant barge-in)
+        wakeEngine.setMultiNetPaused(voiceChat.isPlaybackActive());
+
         // Check barge-in wake word first: instantly interrupt LLM / TTS playback
         WakeEvent wakeEvt;
         if (wakeEngine.pollWakeEvent(wakeEvt)) {
@@ -358,7 +370,8 @@ void loop() {
                         ttsFirstDeltaMs = 0;
                         ui.setFaceMode(FaceMode::SAD);
                         ui.startAssistantStream();
-                    } else if (startsWith(evt.text, "思考") || startsWith(evt.text, "识别")) {
+                    } else if (startsWith(evt.text, "思考") || startsWith(evt.text, "识别") ||
+                               startsWith(evt.text, "执行")) {
                         ui.setFaceMode(FaceMode::THINKING);
                     }
                     break;

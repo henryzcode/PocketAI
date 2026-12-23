@@ -84,6 +84,7 @@ class VoiceChat {
     void runWorkerLoop();
     void runWorker();
     void runDirectAudioTurn(const char *fallbackErrMsg = nullptr);
+    void finalizeAssistantReply(const std::string &userText, std::string &reply);
     void runSpeakOnly();
     void speakReplyIfReady(const std::string &text, bool syncText, bool isError = false);
     void reportError(const std::string &msg);
@@ -91,6 +92,12 @@ class VoiceChat {
     void postDeltaChunked(const std::string &chunk);
 
     bool hasLocalSttConfig() const;
+    bool hasVolcLlmConfig() const;
+    bool hasDefaultLlmConfig() const;
+    bool hasVolcSttConfig() const;
+    bool hasDefaultSttConfig() const;
+    bool useVolcLlm() const;
+    bool useVolcStt() const;
     bool isSttRateLimited(uint32_t nowMs);
     void markSttRateLimited(uint32_t nowMs);
 
@@ -98,11 +105,17 @@ class VoiceChat {
     void updateNoiseFloor(float frameDb, vad_state_t vad, bool idleMode);
 
     uint8_t *buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint32_t &outSampleRate) const;
+    bool transcribePrimary(size_t sampleCount, std::string &outText, std::string &outErr,
+                           int *outHttpCode = nullptr);
     bool transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr,
                          bool useLocalEndpoint = false, int *outHttpCode = nullptr);
+    bool transcribeSliceVolcengine(size_t sampleCount, std::string &outText, std::string &outErr,
+                                   int *outHttpCode = nullptr);
     bool queryLLM(const std::string &userText, std::string &outReply, std::string &outErr);
     bool queryLLMDirectAudio(std::string &outUserText, std::string &outReply, std::string &outErr);
-    bool executeLlmPost(const char *payload, size_t payloadLen, StreamContext &ctx, std::string &outErr);
+    bool executeLlmPost(const char *url, const char *apiKey, const char *payload, size_t payloadLen,
+                        StreamContext &ctx, std::string &outErr,
+                        int *outHttpCode = nullptr, std::string *outErrorBody = nullptr);
 
     bool readSseStream(NetworkClient &stream, bool isChunked, StreamContext &ctx);
     bool handleSseLine(const std::string &line, StreamContext &ctx);
@@ -149,6 +162,7 @@ class VoiceChat {
     volatile bool liveSttBusy_ = false;
     volatile bool sttRateLimited_ = false;
     volatile uint32_t sttFallbackUntilMs_ = 0;
+    bool volcThinkingUnsupported_ = false;
     volatile uint32_t recordingEpoch_ = 0;
     volatile uint32_t liveSnapEpoch_ = 0;
     volatile size_t liveSnapSamples_ = 0;

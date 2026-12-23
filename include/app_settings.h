@@ -65,6 +65,8 @@ struct AppSettings {
     bool ttsSpeakGreeting = true;
 
     // Chat
+    std::string llmProvider = "auto";
+    std::string sttProvider = "auto";
     std::string assistantName = "小智";
     std::string greeting = "你好！我是小智，你的AI助手";
     std::string systemPrompt = "你是小智，用户的随身AI助手。请用简洁自然的中文回答，每次回复控制在60字以内，不使用Markdown格式。";

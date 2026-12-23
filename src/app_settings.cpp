@@ -125,6 +125,8 @@ bool AppSettings::load() {
     ttsSpeakGreeting = getBool(tts, "speak_greeting", ttsSpeakGreeting);
 
     const cJSON *chat = cJSON_GetObjectItemCaseSensitive(root, "chat");
+    llmProvider = getString(chat, "llm_provider", llmProvider);
+    sttProvider = getString(chat, "stt_provider", sttProvider);
     assistantName = getString(chat, "assistant_name", assistantName);
     greeting = getString(chat, "greeting", greeting);
     systemPrompt = getString(chat, "system_prompt", systemPrompt);
