@@ -33,6 +33,18 @@ class VoiceChat {
     void setTtsEngine(TtsEngine *tts) { tts_ = tts; }
     void setPlaybackActive(bool active) { playbackActive_ = active; }
     bool isPlaybackActive() const { return playbackActive_; }
+    using AudioStreamSink = void (*)(const int16_t *pcm, size_t samples, void *ctx);
+    void setCompanionStreamSink(AudioStreamSink sink, void *ctx) {
+        companionSink_ = sink;
+        companionSinkCtx_ = ctx;
+    }
+    void setSuppressLiveStt(bool suppress) { suppressLiveStt_ = suppress; }
+    size_t recordedSamples() const { return recordedSamples_; }
+    uint32_t recordedDurationMs() const {
+        return (settings_.sampleRate > 0)
+                   ? static_cast<uint32_t>((recordedSamples_ * 1000ULL) / settings_.sampleRate)
+                   : 0;
+    }
     void connectWiFi();
     bool isWiFiConnected() const;
     bool hasApiConfig() const;
@@ -173,6 +185,9 @@ class VoiceChat {
     volatile bool processing_ = false;
     volatile bool abortRequested_ = false;
     volatile bool playbackActive_ = false;
+    volatile bool suppressLiveStt_ = false;
+    AudioStreamSink companionSink_ = nullptr;
+    void *companionSinkCtx_ = nullptr;
     volatile WorkerMode workerMode_ = WorkerMode::NONE;
     TaskHandle_t workerTask_ = nullptr;
     TtsEngine *tts_ = nullptr;
