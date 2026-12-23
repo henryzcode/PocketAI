@@ -83,5 +83,11 @@
   "network": {
     "wifi_timeout_ms": 8000,
     "http_timeout_ms": 20000
+  },
+  "companion": {
+    "enabled": true,
+    "ws_port": 8765,
+    "beacon_port": 8766,
+    "mdns_name": "pocketai"
   }
 }
