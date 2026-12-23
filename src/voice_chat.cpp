@@ -507,6 +507,9 @@ void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad
                     }
                     recordedSamples_ = dstPos;
                     lastSpeechSample_ = dstPos;
+                    if (companionSink_ != nullptr && dstPos > 0) {
+                        companionSink_(pcmBuf_, dstPos, companionSinkCtx_);
+                    }
                 }
                 contSpeechSamples_ = activeSpeechSamples_;
                 lastLiveSttMs_ = now;
@@ -532,6 +535,9 @@ void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad
     if (toCopy > 0) {
         memcpy(pcmBuf_ + current, procPcm, toCopy * sizeof(int16_t));
         recordedSamples_ = current + toCopy;
+        if (companionSink_ != nullptr) {
+            companionSink_(procPcm, toCopy, companionSinkCtx_);
+        }
     }
 
     float effectiveThreshDb = floorThreshDb;
@@ -583,7 +589,8 @@ void VoiceChat::onAudioFrame(const int16_t *pcm, size_t samples, vad_state_t vad
 }
 
 void VoiceChat::tickListening(uint32_t nowMs) {
-    if (!recording_ || !speechConfirmed_ || !settings_.liveSttEnabled || settings_.directAudio) {
+    if (suppressLiveStt_ || !recording_ || !speechConfirmed_ || !settings_.liveSttEnabled ||
+        settings_.directAudio) {
         return;
     }
     // Pause Live STT during HTTP 429 fallback cooldown to stop multiplying STT requests
