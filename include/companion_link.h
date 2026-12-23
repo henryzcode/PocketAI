@@ -12,6 +12,8 @@
 enum class CompanionEventType : uint8_t {
     CONNECTED,
     DISCONNECTED,
+    SHOW_PIN,
+    WIFI_RECONNECT,
     STATE,
     SUBTITLE,
     TOOL_STATUS,
@@ -125,4 +127,5 @@ class CompanionLink {
     uint32_t lastActivityMs_ = 0;
 
     char peerNameBuf_[64] = {0};
+    char sessionPin_[8] = {0};
 };

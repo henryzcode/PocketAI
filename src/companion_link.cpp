@@ -6,6 +6,7 @@
 #include <WiFiUdp.h>
 #include <cJSON.h>
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 #include <string.h>
 
 namespace {
@@ -678,6 +679,26 @@ void CompanionLink::handleTextMessage(NetworkClient &client, const char *json, s
         return std::string(m.c_str());
     };
 
+    auto decryptWithSessionOrFallback = [&](const char *salt, const char *iv, const char *data,
+                                            std::string &outPlaintext, std::string &outMatchedPin) -> bool {
+        const std::string mac = getMacLower();
+        if (sessionPin_[0] != '\0') {
+            const std::string sPin(sessionPin_);
+            if (RuntimeSecrets::decryptEnvPayload(sPin, mac, salt, iv, data, outPlaintext)) {
+                outMatchedPin = sPin;
+                return true;
+            }
+        }
+        const std::string fbPin = RuntimeSecrets::instance().activePin(settings_.companionPairPin);
+        if (!fbPin.empty() && fbPin != sessionPin_) {
+            if (RuntimeSecrets::decryptEnvPayload(fbPin, mac, salt, iv, data, outPlaintext)) {
+                outMatchedPin = fbPin;
+                return true;
+            }
+        }
+        return false;
+    };
+
     if (strcmp(type, "hello") == 0) {
         const char *device = getStr("device", "");
         const char *app = getStr("app", "PocketApp");
@@ -686,61 +707,75 @@ void CompanionLink::handleTextMessage(NetworkClient &client, const char *json, s
         peerNameBuf_[sizeof(peerNameBuf_) - 1] = '\0';
         handshakeDone_ = true;
 
+        // Generate a fresh 6-digit random pairing PIN for this session and display it on screen
+        snprintf(sessionPin_, sizeof(sessionPin_), "%06lu",
+                 static_cast<unsigned long>(esp_random() % 1000000UL));
+
         const std::string mac = getMacLower();
-        char ack[256];
+        const std::string ssidEsc = jsonEscape(WiFi.SSID().c_str());
+        char ack[320];
         snprintf(ack, sizeof(ack),
-                 "{\"type\":\"hello_ack\",\"device\":\"PocketAI-ESP32S3\",\"mac\":\"%s\",\"proto\":1,\"sample_rate\":%lu,\"tts_sample_rate\":%lu,\"int_heap\":%lu}",
+                 "{\"type\":\"hello_ack\",\"device\":\"PocketAI-ESP32S3\",\"mac\":\"%s\",\"wifi_ssid\":\"%s\",\"proto\":1,\"sample_rate\":%lu,\"tts_sample_rate\":%lu,\"int_heap\":%lu}",
                  mac.c_str(),
+                 ssidEsc.c_str(),
                  static_cast<unsigned long>(settings_.sampleRate),
                  static_cast<unsigned long>(settings_.ttsSampleRate),
                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
         enqueueOutbound(ack, false);
-        Serial.printf("[PocketLink] Handshake OK | peer=\"%s\" (%s) | mac=%s\n",
-                      peerNameBuf_, app, mac.c_str());
+        Serial.printf("[PocketLink] Handshake OK | peer=\"%s\" (%s) | mac=%s | screenPIN=%s\n",
+                      peerNameBuf_, app, mac.c_str(), sessionPin_);
         postEvent(CompanionEventType::CONNECTED, peerNameBuf_);
+        postEvent(CompanionEventType::SHOW_PIN, sessionPin_);
+    } else if (strcmp(type, "show_pin") == 0) {
+        if (sessionPin_[0] == '\0') {
+            snprintf(sessionPin_, sizeof(sessionPin_), "%06lu",
+                     static_cast<unsigned long>(esp_random() % 1000000UL));
+        }
+        Serial.printf("[PocketLink] Displaying 6-digit screen PIN: %s\n", sessionPin_);
+        postEvent(CompanionEventType::SHOW_PIN, sessionPin_);
     } else if (strcmp(type, "env_push") == 0) {
-        const std::string pin = RuntimeSecrets::instance().activePin(settings_.companionPairPin);
-        const std::string mac = getMacLower();
-        std::string plaintext;
-        const bool ok = RuntimeSecrets::decryptEnvPayload(
-            pin, mac, getStr("salt", ""), getStr("iv", ""), getStr("data", ""), plaintext);
+        std::string plaintext, matchedPin;
+        const bool ok = decryptWithSessionOrFallback(
+            getStr("salt", ""), getStr("iv", ""), getStr("data", ""), plaintext, matchedPin);
 
         std::string resp;
         if (!ok) {
             Serial.println("[PocketLink] env_push auth/decrypt failed (wrong PIN or tampered)");
-            resp = "{\"type\":\"env_push_ack\",\"ok\":false,\"updated\":0,\"message\":\"配对密码错误或数据校验失败\"}";
+            resp = "{\"type\":\"env_push_ack\",\"ok\":false,\"updated\":0,\"message\":\"配对码错误，请核对小智屏幕上的 6 位数字\"}";
         } else {
             bool wifiChanged = false;
             const int updated = RuntimeSecrets::instance().applyEnvJsonAndPersist(
                 plaintext.data(), plaintext.size(), &wifiChanged);
             if (updated >= 0) {
-                char buf[220];
+                char buf[240];
                 snprintf(buf, sizeof(buf),
                          "{\"type\":\"env_push_ack\",\"ok\":true,\"updated\":%d,\"wifi_changed\":%s,\"message\":\"已加密同步 %d 项配置到 NVS%s\"}",
                          updated, wifiChanged ? "true" : "false", updated,
-                         wifiChanged ? "（Wi-Fi 变更重启生效）" : "（已即时生效）");
+                         wifiChanged ? "（正在切换新 Wi-Fi）" : "（已即时生效）");
                 resp = buf;
                 postEvent(CompanionEventType::SUBTITLE, "已收到手机加密 .env 配置");
+                if (wifiChanged) {
+                    postEvent(CompanionEventType::WIFI_RECONNECT, RuntimeSecrets::instance().wifiSsid);
+                }
             } else {
                 resp = "{\"type\":\"env_push_ack\",\"ok\":false,\"updated\":0,\"message\":\"配置 JSON 格式无效\"}";
             }
         }
         sendWsFrame(client, 0x01, reinterpret_cast<const uint8_t *>(resp.data()), resp.size());
     } else if (strcmp(type, "env_pull") == 0) {
-        const std::string pin = RuntimeSecrets::instance().activePin(settings_.companionPairPin);
-        const std::string mac = getMacLower();
-        std::string challenge;
-        const bool authOk = RuntimeSecrets::decryptEnvPayload(
-            pin, mac, getStr("salt", ""), getStr("iv", ""), getStr("data", ""), challenge);
+        std::string challenge, matchedPin;
+        const bool authOk = decryptWithSessionOrFallback(
+            getStr("salt", ""), getStr("iv", ""), getStr("data", ""), challenge, matchedPin);
 
         std::string resp;
         if (!authOk) {
             Serial.println("[PocketLink] env_pull auth failed (wrong PIN)");
-            resp = "{\"type\":\"env_pull_resp\",\"ok\":false,\"message\":\"配对密码错误，拒绝导出 .env\"}";
+            resp = "{\"type\":\"env_pull_resp\",\"ok\":false,\"message\":\"配对码错误，请核对小智屏幕上的 6 位数字\"}";
         } else {
+            const std::string mac = getMacLower();
             const std::string envJson = RuntimeSecrets::instance().exportEnvJson();
             std::string saltB64, ivB64, dataB64;
-            if (RuntimeSecrets::encryptEnvPayload(pin, mac, envJson, saltB64, ivB64, dataB64)) {
+            if (RuntimeSecrets::encryptEnvPayload(matchedPin, mac, envJson, saltB64, ivB64, dataB64)) {
                 resp.reserve(saltB64.size() + ivB64.size() + dataB64.size() + 128);
                 resp = "{\"type\":\"env_pull_resp\",\"ok\":true,\"alg\":\"aes-256-gcm\",\"salt\":\"" +
                        saltB64 + "\",\"iv\":\"" + ivB64 + "\",\"data\":\"" + dataB64 + "\"}";
@@ -751,6 +786,34 @@ void CompanionLink::handleTextMessage(NetworkClient &client, const char *json, s
             }
         }
         sendWsFrame(client, 0x01, reinterpret_cast<const uint8_t *>(resp.data()), resp.size());
+    } else if (strcmp(type, "wifi_set") == 0) {
+        std::string plaintext, matchedPin;
+        const bool ok = decryptWithSessionOrFallback(
+            getStr("salt", ""), getStr("iv", ""), getStr("data", ""), plaintext, matchedPin);
+
+        std::string resp;
+        if (!ok) {
+            Serial.println("[PocketLink] wifi_set auth/decrypt failed (wrong PIN)");
+            resp = "{\"type\":\"wifi_set_ack\",\"ok\":false,\"message\":\"配对码错误，请核对小智屏幕上的 6 位数字\"}";
+            sendWsFrame(client, 0x01, reinterpret_cast<const uint8_t *>(resp.data()), resp.size());
+        } else {
+            bool wifiChanged = false;
+            const int updated = RuntimeSecrets::instance().applyEnvJsonAndPersist(
+                plaintext.data(), plaintext.size(), &wifiChanged);
+            const std::string newSsid = RuntimeSecrets::instance().wifiSsid;
+            if (updated > 0 && !newSsid.empty()) {
+                char buf[240];
+                snprintf(buf, sizeof(buf),
+                         "{\"type\":\"wifi_set_ack\",\"ok\":true,\"ssid\":\"%s\",\"message\":\"已加密保存 Wi-Fi（%s），正在切换连接\"}",
+                         jsonEscape(newSsid.c_str()).c_str(), jsonEscape(newSsid.c_str()).c_str());
+                resp = buf;
+                sendWsFrame(client, 0x01, reinterpret_cast<const uint8_t *>(resp.data()), resp.size());
+                postEvent(CompanionEventType::WIFI_RECONNECT, newSsid);
+            } else {
+                resp = "{\"type\":\"wifi_set_ack\",\"ok\":false,\"message\":\"Wi-Fi 名称不能为空\"}";
+                sendWsFrame(client, 0x01, reinterpret_cast<const uint8_t *>(resp.data()), resp.size());
+            }
+        }
     } else if (strcmp(type, "ping") == 0) {
         const cJSON *tsItem = cJSON_GetObjectItemCaseSensitive(root, "ts");
         const long long ts = (tsItem && cJSON_IsNumber(tsItem)) ? static_cast<long long>(tsItem->valuedouble) : 0;
@@ -836,6 +899,10 @@ void CompanionLink::runWsLoop() {
 
     while (true) {
         if (WiFi.status() != WL_CONNECTED) {
+            if (servicesReady_) {
+                MDNS.end();
+                servicesReady_ = false;
+            }
             if (connected_) {
                 client.stop();
                 connected_ = false;
