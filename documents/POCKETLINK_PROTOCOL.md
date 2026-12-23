@@ -87,19 +87,21 @@ Raw 16-bit signed little-endian mono PCM audio prefixed by a **4-byte header**:
 
 ---
 
-## 4. Lightweight Hardware-Accelerated Encrypted `.env` Sync (`env-enc-v1`)
+## 4. Lightweight Hardware-Accelerated Encrypted `.env` & Wi-Fi Sync (`env-enc-v1`)
 
-To synchronize `.env` secrets bidirectionally between Phone App and ESP32-S3 with **zero persistent RAM overhead** and **< 0.2 ms CPU time**, PocketLink uses ESP32-S3 silicon-accelerated **SHA-256 + AES-256-GCM** (no RSA/ECDH/TLS handshake bloat):
+To synchronize `.env` secrets and Wi-Fi credentials bidirectionally between Phone App and ESP32-S3 with **zero persistent RAM overhead** and **< 0.2 ms CPU time**, PocketLink uses ESP32-S3 silicon-accelerated **SHA-256 + AES-256-GCM** (no RSA/ECDH/TLS handshake bloat):
 
-1. **Key Derivation (64-round hardware SHA-256)**:
-   - `mac` = lowercase ESP32 Wi-Fi MAC returned in `hello_ack` (e.g. `d8:85:ac:d6:f9:1c`).
+1. **Dynamic 6-Digit Screen Pairing PIN**:
+   - On every new WebSocket connection (`hello`), ESP32 generates a fresh random 6-digit numeric PIN (`esp_random() % 1000000`) and displays `配对码：XXXXXX` directly on its ST7789 screen for 20 seconds (Phone can also send `{"type":"show_pin"}` anytime to re-display it).
+   - `hello_ack` returns `mac` (lowercase Wi-Fi MAC) and `wifi_ssid` (currently connected SSID).
+2. **Key Derivation (64-round hardware SHA-256)**:
    - `salt` = 16 random bytes generated per message.
-   - `key = SHA256("PocketLink-ENV-v1:" || UTF8(pair_pin) || ":" || UTF8(mac) || ":" || salt)`
+   - `key = SHA256("PocketLink-ENV-v1:" || UTF8(pin) || ":" || UTF8(mac) || ":" || salt)`
    - Repeat 63 times: `key = SHA256(key || salt)` → 32-byte AES-256 key.
-2. **AEAD Cipher (`AES-256-GCM`)**:
-   - `iv` = 12 random bytes per message.
-   - `aad` = ASCII `"pocketlink-env-v1"` (17 bytes).
-   - `data` = `Base64(ciphertext || 16-byte GCM auth tag)`.
-3. **Messages**:
-   - **Phone → ESP32 (`env_push`)**: `{"type":"env_push","alg":"aes-256-gcm","salt":"...","iv":"...","data":"..."}` → ESP32 verifies GCM tag, writes keys to NVS (`pocket_env`), hot-reloads `RuntimeSecrets`, replies `{"type":"env_push_ack","ok":true,"updated":N,"message":"..."}`.
-   - **Phone → ESP32 (`env_pull`)**: Phone sends encrypted challenge `{"op":"pull","ts":...}` using the same scheme; ESP32 verifies PIN first, then encrypts its active `.env` with a fresh `salt` & `iv` and replies `{"type":"env_pull_resp","ok":true,"alg":"aes-256-gcm","salt":"...","iv":"...","data":"..."}`.
+3. **AEAD Cipher (`AES-256-GCM`)**:
+   - `iv` = 12 random bytes per message; `aad` = ASCII `"pocketlink-env-v1"` (17 bytes); `data` = `Base64(ciphertext || 16-byte GCM tag)`.
+4. **Messages**:
+   - `{"type":"show_pin"}` → ESP32 wakes screen and shows the current 6-digit PIN for 20 s.
+   - **Phone → ESP32 (`env_push`)**: encrypted JSON of `.env` keys → ESP32 verifies GCM tag, saves to NVS (`pocket_env`), hot-reloads `RuntimeSecrets`, replies `env_push_ack`.
+   - **Phone → ESP32 (`env_pull`)**: encrypted challenge `{"op":"pull","ts":...}` → ESP32 verifies PIN first, encrypts its active `.env` with fresh `salt` & `iv`, replies `env_pull_resp`.
+   - **Phone → ESP32 (`wifi_set`)**: encrypted `{"WIFI_SSID":"...","WIFI_PASSWORD":"..."}` → ESP32 verifies GCM tag, persists Wi-Fi to NVS, replies `wifi_set_ack`, then disconnects old Wi-Fi and immediately connects to the new Wi-Fi!

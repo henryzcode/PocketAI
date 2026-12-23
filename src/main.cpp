@@ -218,6 +218,46 @@ void handleCompanionEvents(uint32_t now) {
                 }
                 break;
 
+            case CompanionEventType::SHOW_PIN:
+                wakeFromSleepIfNeeded();
+                if (appState == AppState::IDLE) {
+                    ui.setStatus("配对码");
+                    ui.setFaceMode(FaceMode::HAPPY);
+                    ui.setSubtitle(std::string("配对码：") + cevt.text);
+                    // Hold the 6-digit PIN clearly on screen for 20 seconds so user can read & type it
+                    idleClearSubtitleAtMs = now + 20000U;
+                    idleSinceMs = now;
+                    ui.renderFrame();
+                }
+                break;
+
+            case CompanionEventType::WIFI_RECONNECT: {
+                wakeFromSleepIfNeeded();
+                companionLink.stopPlayback();
+                ui.setFaceMode(FaceMode::THINKING);
+                ui.setStatus("切换Wi-Fi...");
+                ui.setSubtitle(std::string("正在连接：") + cevt.text);
+                ui.renderFrame();
+                // Allow the WebSocket wifi_set_ack frame to flush to the phone before disconnecting
+                delay(1000);
+                WiFi.disconnect(false, false);
+                delay(200);
+                voiceChat.connectWiFi();
+                if (voiceChat.isWiFiConnected()) {
+                    ui.setFaceMode(FaceMode::HAPPY);
+                    ui.setStatus("在线");
+                    ui.setSubtitle(std::string("Wi-Fi已连：") + WiFi.localIP().toString().c_str());
+                } else {
+                    ui.setFaceMode(FaceMode::SAD);
+                    ui.setStatus("离线");
+                    ui.setSubtitle("新 Wi-Fi 连接失败，请检查密码");
+                }
+                idleClearSubtitleAtMs = millis() + 6000U;
+                idleSinceMs = millis();
+                ui.renderFrame();
+                break;
+            }
+
             case CompanionEventType::STATE:
                 wakeFromSleepIfNeeded();
                 ui.setFaceMode(cevt.face);
