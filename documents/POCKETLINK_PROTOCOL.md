@@ -84,3 +84,22 @@ Raw 16-bit signed little-endian mono PCM audio prefixed by a **4-byte header**:
 | `audio_end` | `duration_ms`, `reason` (`vad_silence`/`max_len`) | User finished speaking; phone runs STT → LLM (+ tools) → TTS. |
 | `audio_cancel` | `reason` (`no_speech`/`too_short`) | Recording discarded (silence/noise only); phone resets turn. |
 | `barge_in` | `word` | User interrupted during processing/TTS; phone aborts current LLM/TTS immediately. |
+
+---
+
+## 4. Lightweight Hardware-Accelerated Encrypted `.env` Sync (`env-enc-v1`)
+
+To synchronize `.env` secrets bidirectionally between Phone App and ESP32-S3 with **zero persistent RAM overhead** and **< 0.2 ms CPU time**, PocketLink uses ESP32-S3 silicon-accelerated **SHA-256 + AES-256-GCM** (no RSA/ECDH/TLS handshake bloat):
+
+1. **Key Derivation (64-round hardware SHA-256)**:
+   - `mac` = lowercase ESP32 Wi-Fi MAC returned in `hello_ack` (e.g. `d8:85:ac:d6:f9:1c`).
+   - `salt` = 16 random bytes generated per message.
+   - `key = SHA256("PocketLink-ENV-v1:" || UTF8(pair_pin) || ":" || UTF8(mac) || ":" || salt)`
+   - Repeat 63 times: `key = SHA256(key || salt)` → 32-byte AES-256 key.
+2. **AEAD Cipher (`AES-256-GCM`)**:
+   - `iv` = 12 random bytes per message.
+   - `aad` = ASCII `"pocketlink-env-v1"` (17 bytes).
+   - `data` = `Base64(ciphertext || 16-byte GCM auth tag)`.
+3. **Messages**:
+   - **Phone → ESP32 (`env_push`)**: `{"type":"env_push","alg":"aes-256-gcm","salt":"...","iv":"...","data":"..."}` → ESP32 verifies GCM tag, writes keys to NVS (`pocket_env`), hot-reloads `RuntimeSecrets`, replies `{"type":"env_push_ack","ok":true,"updated":N,"message":"..."}`.
+   - **Phone → ESP32 (`env_pull`)**: Phone sends encrypted challenge `{"op":"pull","ts":...}` using the same scheme; ESP32 verifies PIN first, then encrypts its active `.env` with a fresh `salt` & `iv` and replies `{"type":"env_pull_resp","ok":true,"alg":"aes-256-gcm","salt":"...","iv":"...","data":"..."}`.

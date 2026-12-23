@@ -65,7 +65,7 @@ class CompanionLink {
     void sendDiscoveryBeacon();
     bool performWsHandshake(class NetworkClient &client);
     bool readWsFrame(class NetworkClient &client);
-    void handleTextMessage(const char *json, size_t len);
+    void handleTextMessage(class NetworkClient &client, const char *json, size_t len);
     void handleBinaryMessage(const uint8_t *data, size_t len);
 
     bool sendWsFrame(class NetworkClient &client, uint8_t opcode, const uint8_t *payload, size_t len);

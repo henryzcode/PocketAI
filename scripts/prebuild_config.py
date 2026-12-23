@@ -114,6 +114,8 @@ def generate_secrets_header() -> None:
         ("SECRET_VOLC_TTS_RESOURCE_ID", "VOLC_TTS_RESOURCE_ID", "seed-tts-2.0"),
         ("SECRET_VOLC_TTS_CLUSTER", "VOLC_TTS_CLUSTER", "volcano_tts"),
         ("SECRET_VOLC_TTS_VOICE", "VOLC_TTS_VOICE", "zh_female_vv_uranus_bigtts"),
+        # PocketLink encrypted .env sync pairing PIN (overrides settings.json companion.pair_pin)
+        ("SECRET_COMPANION_PIN", "COMPANION_PIN", ""),
     ]
 
     lines = [

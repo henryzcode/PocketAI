@@ -1,5 +1,5 @@
 #include "tts_engine.h"
-#include "secrets_gen.h"
+#include "runtime_secrets.h"
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
