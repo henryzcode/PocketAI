@@ -18,6 +18,7 @@ class TtsEngine {
 
     bool isConfigured() const;
     bool isLocalReady() const { return localTts_ != nullptr; }
+    bool isVolcConfigured() const;
     bool isCloudConfigured() const;
     bool speak(const std::string &text, std::string &outErr,
                TtsTextDeltaCallback deltaCb = nullptr, void *deltaCtx = nullptr);
@@ -33,6 +34,8 @@ class TtsEngine {
     bool useGeminiProvider() const;
     bool speakLocal(const std::string &text, std::string &outErr,
                     TtsTextDeltaCallback deltaCb, void *deltaCtx);
+    bool speakVolcengine(const std::string &text, std::string &outErr,
+                         TtsTextDeltaCallback deltaCb, void *deltaCtx);
     bool speakGemini(const std::string &text, std::string &outErr,
                      TtsTextDeltaCallback deltaCb, void *deltaCtx);
     bool speakOpenAi(const std::string &text, std::string &outErr,

@@ -65,6 +65,8 @@ struct AppSettings {
     bool ttsSpeakGreeting = true;
 
     // Chat
+    std::string llmProvider = "auto";
+    std::string sttProvider = "auto";
     std::string assistantName = "小智";
     std::string greeting = "你好！我是小智，你的AI助手";
     std::string systemPrompt = "你是小智，用户的随身AI助手。请用简洁自然的中文回答，每次回复控制在60字以内，不使用Markdown格式。";
@@ -86,6 +88,15 @@ struct AppSettings {
     // Network
     uint32_t wifiTimeoutMs = 8000;
     uint32_t httpTimeoutMs = 20000;
+
+    // Phone control (iPhone BLE HID + Android Wireless ADB)
+    bool phoneEnabled = true;
+    std::string phoneDefaultTarget = "auto";
+    bool phoneBleEnabled = true;
+    std::string phoneBleName = "PocketAI";
+    bool phoneAdbEnabled = true;
+    uint16_t phoneAdbPort = 5555;
+    uint32_t phoneAdbTimeoutMs = 4000;
 
     bool load();
 };

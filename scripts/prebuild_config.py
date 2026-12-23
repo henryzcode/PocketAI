@@ -98,6 +98,25 @@ def generate_secrets_header() -> None:
         ("SECRET_TTS_API_KEY", "TTS_API_KEY", ""),
         ("SECRET_TTS_MODEL", "TTS_MODEL", ""),
         ("SECRET_TTS_VOICE", "TTS_VOICE", ""),
+        # Volcengine (火山引擎: 火山方舟 LLM + 豆包语音 STT / TTS)
+        ("SECRET_VOLC_LLM_API_URL", "VOLC_LLM_API_URL", "https://ark.cn-beijing.volces.com/api/v3/chat/completions"),
+        ("SECRET_VOLC_LLM_API_KEY", "VOLC_LLM_API_KEY", ""),
+        ("SECRET_VOLC_LLM_MODEL", "VOLC_LLM_MODEL", ""),
+        ("SECRET_VOLC_APP_ID", "VOLC_APP_ID", ""),
+        ("SECRET_VOLC_ACCESS_TOKEN", "VOLC_ACCESS_TOKEN", ""),
+        ("SECRET_VOLC_STT_API_URL", "VOLC_STT_API_URL", "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"),
+        ("SECRET_VOLC_STT_APP_ID", "VOLC_STT_APP_ID", ""),
+        ("SECRET_VOLC_STT_ACCESS_TOKEN", "VOLC_STT_ACCESS_TOKEN", ""),
+        ("SECRET_VOLC_STT_RESOURCE_ID", "VOLC_STT_RESOURCE_ID", "volc.bigasr.auc_turbo"),
+        ("SECRET_VOLC_TTS_API_URL", "VOLC_TTS_API_URL", "https://openspeech.bytedance.com/api/v3/tts/unidirectional"),
+        ("SECRET_VOLC_TTS_APP_ID", "VOLC_TTS_APP_ID", ""),
+        ("SECRET_VOLC_TTS_ACCESS_TOKEN", "VOLC_TTS_ACCESS_TOKEN", ""),
+        ("SECRET_VOLC_TTS_RESOURCE_ID", "VOLC_TTS_RESOURCE_ID", "seed-tts-2.0"),
+        ("SECRET_VOLC_TTS_CLUSTER", "VOLC_TTS_CLUSTER", "volcano_tts"),
+        ("SECRET_VOLC_TTS_VOICE", "VOLC_TTS_VOICE", "zh_female_vv_uranus_bigtts"),
+        # Android Wireless ADB (adb tcpip 5555)
+        ("SECRET_ANDROID_ADB_HOST", "ANDROID_ADB_HOST", ""),
+        ("SECRET_ANDROID_ADB_PORT", "ANDROID_ADB_PORT", ""),
     ]
 
     lines = [

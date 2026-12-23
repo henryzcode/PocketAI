@@ -136,8 +136,8 @@ bool AudioOutput::playPcmBuffer(const int16_t *samples, size_t count,
     }
 
     const UBaseType_t prevPrio = uxTaskPriorityGet(nullptr);
-    if (prevPrio < 5) {
-        vTaskPrioritySet(nullptr, 5);
+    if (prevPrio < 6) {
+        vTaskPrioritySet(nullptr, 6);
     }
 
     constexpr size_t DMA_LATENCY_SAMPLES = 8 * 384;  // Matches dma_desc_num * dma_frame_num
@@ -226,7 +226,7 @@ bool AudioOutput::playPcmBuffer(const int16_t *samples, size_t count,
         writeSilenceMs(20);
     }
 
-    if (prevPrio < 5) {
+    if (prevPrio < 6) {
         vTaskPrioritySet(nullptr, prevPrio);
     }
     return !interrupted;

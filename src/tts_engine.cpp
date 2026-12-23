@@ -7,9 +7,12 @@
 #include <WiFiClientSecure.h>
 #include <cJSON.h>
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 #include <esp_tts_voice_template.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
@@ -373,6 +376,135 @@ class GeminiAudioJsonParser {
     uint8_t b64Len_ = 0;
 };
 
+std::string generateUuidV4() {
+    const uint32_t r0 = esp_random();
+    const uint32_t r1 = esp_random();
+    const uint32_t r2 = esp_random();
+    const uint32_t r3 = esp_random();
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%08lx-%04lx-4%03lx-%04lx-%04lx%08lx",
+             static_cast<unsigned long>(r0),
+             static_cast<unsigned long>((r1 >> 16) & 0xFFFF),
+             static_cast<unsigned long>(r1 & 0x0FFF),
+             static_cast<unsigned long>(0x8000 | ((r2 >> 16) & 0x3FFF)),
+             static_cast<unsigned long>(r2 & 0xFFFF),
+             static_cast<unsigned long>(r3));
+    return std::string(buf);
+}
+
+// Streaming base64 PCM extractor for Volcengine OpenSpeech TTS (supports both V3 NDJSON & V1 JSON)
+class VolcAudioJsonParser {
+  public:
+    explicit VolcAudioJsonParser(PsramPcmBuffer &pcm) : pcm_(pcm) {}
+
+    void feed(const uint8_t *data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            processChar(static_cast<char>(data[i]));
+        }
+    }
+
+    void finish() { flushB64(); }
+    const std::string &diag() const { return diagBuf_; }
+
+  private:
+    enum class State : uint8_t {
+        SCAN,
+        WAIT_DATA_COLON,
+        WAIT_DATA_VALUE,
+        IN_DATA,
+    };
+
+    void flushB64() {
+        if (b64Len_ < 2) {
+            b64Len_ = 0;
+            return;
+        }
+        uint8_t out3[3];
+        const int8_t v0 = b64Quad_[0];
+        const int8_t v1 = b64Quad_[1];
+        const int8_t v2 = (b64Len_ > 2) ? b64Quad_[2] : -2;
+        const int8_t v3 = (b64Len_ > 3) ? b64Quad_[3] : -2;
+        if (v0 >= 0 && v1 >= 0) {
+            out3[0] = static_cast<uint8_t>((v0 << 2) | (v1 >> 4));
+            size_t outN = 1;
+            if (v2 >= 0) {
+                out3[1] = static_cast<uint8_t>(((v1 & 0x0F) << 4) | (v2 >> 2));
+                outN = 2;
+                if (v3 >= 0) {
+                    out3[2] = static_cast<uint8_t>(((v2 & 0x03) << 6) | v3);
+                    outN = 3;
+                }
+            }
+            pcm_.pushBytes(out3, outN);
+        }
+        b64Len_ = 0;
+    }
+
+    void appendDiag(char c) {
+        if (diagBuf_.size() < 320 && c != '\r') {
+            diagBuf_.push_back(c);
+        }
+    }
+
+    void processChar(char c) {
+        switch (state_) {
+            case State::SCAN:
+                appendDiag(c);
+                recent_.push_back(c);
+                if (recent_.size() > 8) {
+                    recent_.erase(0, recent_.size() - 8);
+                }
+                if (recent_.size() >= 6 && recent_.compare(recent_.size() - 6, 6, "\"data\"") == 0) {
+                    state_ = State::WAIT_DATA_COLON;
+                }
+                break;
+
+            case State::WAIT_DATA_COLON:
+                appendDiag(c);
+                if (c == ':') {
+                    state_ = State::WAIT_DATA_VALUE;
+                } else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                    state_ = State::SCAN;
+                }
+                break;
+
+            case State::WAIT_DATA_VALUE:
+                if (c == '"') {
+                    b64Len_ = 0;
+                    state_ = State::IN_DATA;
+                } else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                    appendDiag(c);
+                    state_ = State::SCAN;
+                }
+                break;
+
+            case State::IN_DATA:
+                if (c == '"') {
+                    flushB64();
+                    state_ = State::SCAN;
+                } else {
+                    const int8_t val = b64DecodeChar(static_cast<unsigned char>(c));
+                    if (val == -2) {
+                        flushB64();
+                    } else if (val >= 0) {
+                        b64Quad_[b64Len_++] = val;
+                        if (b64Len_ == 4) {
+                            flushB64();
+                        }
+                    }
+                }
+                break;
+        }
+    }
+
+    PsramPcmBuffer &pcm_;
+    State state_ = State::SCAN;
+    std::string recent_;
+    std::string diagBuf_;
+    int8_t b64Quad_[4] = {0, 0, 0, 0};
+    uint8_t b64Len_ = 0;
+};
+
 void replaceAll(std::string &s, const char *from, const char *to) {
     const size_t flen = strlen(from);
     const size_t tlen = strlen(to);
@@ -565,8 +697,15 @@ bool TtsEngine::begin(AudioOutput &audioOut, const AppSettings &settings) {
         return true;
     }
 
-    if (settings_.ttsProvider == "local" || settings_.ttsProvider == "auto") {
-        initLocalTts();
+    // Always initialize local offline ESP-TTS so error alerts and offline fallback work in every mode
+    initLocalTts();
+
+    const char *cloudName = "OFF";
+    if (isVolcConfigured() && (settings_.ttsProvider == "volcengine" || settings_.ttsProvider == "auto" ||
+                               settings_.ttsProvider == "cloud")) {
+        cloudName = "Volcengine";
+    } else if (isCloudConfigured()) {
+        cloudName = useGeminiProvider() ? "Gemini" : "OpenAI";
     }
 
     const unsigned int effLocalSpeed =
@@ -574,7 +713,7 @@ bool TtsEngine::begin(AudioOutput &audioOut, const AppSettings &settings) {
     Serial.printf("[TTS] Ready | mode=%s | local=%s | cloud=%s | speed=%.2fx(L%u) | sync=%.2fx\n",
                   settings_.ttsProvider.c_str(),
                   isLocalReady() ? "ON" : "OFF",
-                  isCloudConfigured() ? (useGeminiProvider() ? "Gemini" : "OpenAI") : "OFF",
+                  cloudName,
                   settings_.ttsSpeechSpeed,
                   effLocalSpeed,
                   settings_.ttsTextSyncSpeed);
@@ -668,6 +807,13 @@ bool TtsEngine::initLocalTts() {
     return true;
 }
 
+bool TtsEngine::isVolcConfigured() const {
+    const char *appId = isNonEmpty(SECRET_VOLC_TTS_APP_ID) ? SECRET_VOLC_TTS_APP_ID : SECRET_VOLC_APP_ID;
+    const char *token =
+        isNonEmpty(SECRET_VOLC_TTS_ACCESS_TOKEN) ? SECRET_VOLC_TTS_ACCESS_TOKEN : SECRET_VOLC_ACCESS_TOKEN;
+    return isNonEmpty(appId) && isNonEmpty(token) && isNonEmpty(SECRET_VOLC_TTS_API_URL);
+}
+
 bool TtsEngine::useGeminiProvider() const {
     if (isNonEmpty(SECRET_TTS_API_URL)) {
         return strContains(SECRET_TTS_API_URL, "generativelanguage.googleapis.com");
@@ -676,6 +822,9 @@ bool TtsEngine::useGeminiProvider() const {
 }
 
 bool TtsEngine::isCloudConfigured() const {
+    if (isVolcConfigured()) {
+        return true;
+    }
     if (isNonEmpty(SECRET_TTS_API_KEY)) {
         return true;
     }
@@ -770,15 +919,54 @@ bool TtsEngine::speak(const std::string &text, std::string &outErr,
         return speakLocal(text, outErr, deltaCb, deltaCtx);
     }
 
-    if (settings_.ttsProvider == "auto") {
-        if (isCloudConfigured() && WiFi.status() == WL_CONNECTED) {
-            bool ok = useGeminiProvider()
-                          ? speakGemini(text, outErr, deltaCb, deltaCtx)
-                          : speakOpenAi(text, outErr, deltaCb, deltaCtx);
-            if (ok || stopRequested_) {
-                return ok;
+    if (settings_.ttsProvider == "volcengine") {
+        if (isVolcConfigured() && WiFi.status() == WL_CONNECTED) {
+            if (speakVolcengine(text, outErr, deltaCb, deltaCtx) || stopRequested_) {
+                return !stopRequested_;
             }
-            Serial.printf("[TTS] Cloud failed (%s), falling back to local ESP-TTS\n", outErr.c_str());
+            Serial.printf("[TTS] Volcengine failed (%s), falling back to local ESP-TTS\n", outErr.c_str());
+        }
+        return speakLocal(text, outErr, deltaCb, deltaCtx);
+    }
+
+    if (settings_.ttsProvider == "google" || settings_.ttsProvider == "gemini") {
+        if ((isNonEmpty(SECRET_TTS_API_KEY) || isNonEmpty(SECRET_LLM_API_KEY)) &&
+            WiFi.status() == WL_CONNECTED) {
+            if (speakGemini(text, outErr, deltaCb, deltaCtx) || stopRequested_) {
+                return !stopRequested_;
+            }
+            Serial.printf("[TTS] Gemini failed (%s), falling back to local ESP-TTS\n", outErr.c_str());
+        }
+        return speakLocal(text, outErr, deltaCb, deltaCtx);
+    }
+
+    if (settings_.ttsProvider == "openai") {
+        if (isNonEmpty(SECRET_TTS_API_URL) && WiFi.status() == WL_CONNECTED) {
+            if (speakOpenAi(text, outErr, deltaCb, deltaCtx) || stopRequested_) {
+                return !stopRequested_;
+            }
+            Serial.printf("[TTS] OpenAI failed (%s), falling back to local ESP-TTS\n", outErr.c_str());
+        }
+        return speakLocal(text, outErr, deltaCb, deltaCtx);
+    }
+
+    if (settings_.ttsProvider == "auto") {
+        if (WiFi.status() == WL_CONNECTED) {
+            if (isVolcConfigured()) {
+                if (speakVolcengine(text, outErr, deltaCb, deltaCtx) || stopRequested_) {
+                    return !stopRequested_;
+                }
+                Serial.printf("[TTS] Volcengine failed (%s), falling back to local ESP-TTS\n",
+                              outErr.c_str());
+            } else if (isCloudConfigured()) {
+                bool ok = useGeminiProvider()
+                              ? speakGemini(text, outErr, deltaCb, deltaCtx)
+                              : speakOpenAi(text, outErr, deltaCb, deltaCtx);
+                if (ok || stopRequested_) {
+                    return ok;
+                }
+                Serial.printf("[TTS] Cloud failed (%s), falling back to local ESP-TTS\n", outErr.c_str());
+            }
         }
         return speakLocal(text, outErr, deltaCb, deltaCtx);
     }
@@ -787,6 +975,9 @@ bool TtsEngine::speak(const std::string &text, std::string &outErr,
     if (WiFi.status() != WL_CONNECTED) {
         outErr = "Wi-Fi 未连接";
         return false;
+    }
+    if (isVolcConfigured()) {
+        return speakVolcengine(text, outErr, deltaCb, deltaCtx);
     }
     return useGeminiProvider()
                ? speakGemini(text, outErr, deltaCb, deltaCtx)
@@ -823,8 +1014,8 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
     bool interrupted = false;
 
     const UBaseType_t prevPrio = uxTaskPriorityGet(nullptr);
-    if (prevPrio < 5) {
-        vTaskPrioritySet(nullptr, 5);
+    if (prevPrio < 6) {
+        vTaskPrioritySet(nullptr, 6);
     }
 
     // Emit initial character right as first audio begins streaming
@@ -850,7 +1041,7 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
                 break;
             }
             size_t slice = static_cast<size_t>(len) - offset;
-            if (slice > 256) slice = 256;
+            if (slice > 512) slice = 512;
             const size_t wrote = audioOut_->writePcm16(pcm + offset, slice, 300);
             offset += slice;
             writtenSamples += wrote;
@@ -893,7 +1084,7 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
         audioOut_->writeSilenceMs(20);
     }
 
-    if (prevPrio < 5) {
+    if (prevPrio < 6) {
         vTaskPrioritySet(nullptr, prevPrio);
     }
 
@@ -908,6 +1099,182 @@ bool TtsEngine::speakLocal(const std::string &text, std::string &outErr,
                   static_cast<unsigned long>(millis() - t0),
                   static_cast<unsigned long>(localSampleRate_));
     return writtenSamples > 0;
+}
+
+bool TtsEngine::speakVolcengine(const std::string &text, std::string &outErr,
+                                TtsTextDeltaCallback deltaCb, void *deltaCtx) {
+    const char *url = SECRET_VOLC_TTS_API_URL;
+    const char *appId = isNonEmpty(SECRET_VOLC_TTS_APP_ID) ? SECRET_VOLC_TTS_APP_ID : SECRET_VOLC_APP_ID;
+    const char *token =
+        isNonEmpty(SECRET_VOLC_TTS_ACCESS_TOKEN) ? SECRET_VOLC_TTS_ACCESS_TOKEN : SECRET_VOLC_ACCESS_TOKEN;
+    const char *voice = isNonEmpty(SECRET_VOLC_TTS_VOICE) ? SECRET_VOLC_TTS_VOICE : "zh_female_vv_uranus_bigtts";
+    const char *resourceId =
+        isNonEmpty(SECRET_VOLC_TTS_RESOURCE_ID) ? SECRET_VOLC_TTS_RESOURCE_ID : "seed-tts-2.0";
+    const char *cluster = isNonEmpty(SECRET_VOLC_TTS_CLUSTER) ? SECRET_VOLC_TTS_CLUSTER : "volcano_tts";
+
+    if (!isNonEmpty(url) || !isNonEmpty(appId) || !isNonEmpty(token)) {
+        outErr = "火山语音合成未配置";
+        return false;
+    }
+
+    const bool useV1 = strContains(url, "/api/v1/tts");
+    const uint32_t sampleRate =
+        (settings_.ttsSampleRate >= 8000 && settings_.ttsSampleRate <= 48000) ? settings_.ttsSampleRate : 24000;
+    const std::string reqId = generateUuidV4();
+
+    cJSON *req = cJSON_CreateObject();
+    if (useV1) {
+        cJSON *appObj = cJSON_AddObjectToObject(req, "app");
+        cJSON_AddStringToObject(appObj, "appid", appId);
+        cJSON_AddStringToObject(appObj, "token", token);
+        cJSON_AddStringToObject(appObj, "cluster", cluster);
+
+        cJSON *userObj = cJSON_AddObjectToObject(req, "user");
+        cJSON_AddStringToObject(userObj, "uid", "pocketai_esp32s3");
+
+        cJSON *audioObj = cJSON_AddObjectToObject(req, "audio");
+        cJSON_AddStringToObject(audioObj, "voice_type", voice);
+        cJSON_AddStringToObject(audioObj, "encoding", "pcm");
+        cJSON_AddNumberToObject(audioObj, "rate", static_cast<double>(sampleRate));
+        cJSON_AddNumberToObject(audioObj, "speed_ratio", settings_.ttsSpeechSpeed);
+        cJSON_AddNumberToObject(audioObj, "volume_ratio", 1.0);
+        cJSON_AddNumberToObject(audioObj, "pitch_ratio", 1.0);
+
+        cJSON *reqObj = cJSON_AddObjectToObject(req, "request");
+        cJSON_AddStringToObject(reqObj, "reqid", reqId.c_str());
+        cJSON_AddStringToObject(reqObj, "text", text.c_str());
+        cJSON_AddStringToObject(reqObj, "text_type", "plain");
+        cJSON_AddStringToObject(reqObj, "operation", "query");
+    } else {
+        // Volcengine OpenSpeech V3 unidirectional HTTP streaming API
+        cJSON *userObj = cJSON_AddObjectToObject(req, "user");
+        cJSON_AddStringToObject(userObj, "uid", "pocketai_esp32s3");
+
+        cJSON *reqParams = cJSON_AddObjectToObject(req, "req_params");
+        cJSON_AddStringToObject(reqParams, "text", text.c_str());
+        cJSON_AddStringToObject(reqParams, "speaker", voice);
+
+        int speechRate = static_cast<int>(roundf((settings_.ttsSpeechSpeed - 1.0f) * 100.0f));
+        if (speechRate < -50) speechRate = -50;
+        if (speechRate > 100) speechRate = 100;
+
+        cJSON *audioParams = cJSON_AddObjectToObject(reqParams, "audio_params");
+        cJSON_AddStringToObject(audioParams, "format", "pcm");
+        cJSON_AddNumberToObject(audioParams, "sample_rate", static_cast<double>(sampleRate));
+        cJSON_AddNumberToObject(audioParams, "speech_rate", speechRate);
+    }
+
+    char *payload = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (payload == nullptr) {
+        outErr = "火山 TTS 请求构造失败";
+        return false;
+    }
+
+    PsramPcmBuffer pcmBuf;
+    if (!pcmBuf.ready()) {
+        cJSON_free(payload);
+        outErr = "PSRAM 音频缓存分配失败";
+        return false;
+    }
+
+    HTTPClient http;
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    const char *headerKeys[] = {"Transfer-Encoding"};
+    bool begun = false;
+    if (isHttps(url)) {
+        tlsClient.setInsecure();
+        tlsClient.setTimeout(settings_.httpTimeoutMs);
+        tlsClient.setHandshakeTimeout(12);
+        begun = http.begin(tlsClient, url);
+    } else {
+        begun = http.begin(plainClient, url);
+    }
+    if (!begun) {
+        cJSON_free(payload);
+        outErr = "无法连接火山 TTS 服务";
+        return false;
+    }
+
+    http.collectHeaders(headerKeys, 1);
+    http.setConnectTimeout(10000);
+    http.setAcceptEncoding("identity");
+    http.setTimeout(settings_.httpTimeoutMs);
+    http.addHeader("Content-Type", "application/json");
+    if (useV1) {
+        // Volcengine V1 requires a semicolon after Bearer: "Bearer;<token>"
+        http.addHeader("Authorization", String("Bearer;") + token);
+    } else {
+        http.addHeader("X-Api-App-Id", appId);
+        http.addHeader("X-Api-Access-Key", token);
+        http.addHeader("X-Api-Resource-Id", resourceId);
+        http.addHeader("X-Api-Request-Id", reqId.c_str());
+    }
+
+    const uint32_t t0 = millis();
+    const int code = http.POST(reinterpret_cast<uint8_t *>(payload), strlen(payload));
+    cJSON_free(payload);
+
+    if (code <= 0) {
+        Serial.printf("[TTS] Volcengine HTTP error: %s\n", http.errorToString(code).c_str());
+        http.end();
+        outErr = "火山 TTS 网络超时";
+        return false;
+    }
+    if (code < 200 || code >= 300) {
+        const String resp = http.getString();
+        Serial.printf("[TTS] Volcengine HTTP %d: %s\n", code, resp.c_str());
+        http.end();
+        outErr = "火山 TTS 接口错误 (" + std::to_string(code) + ")";
+        return false;
+    }
+
+    String te = http.header("Transfer-Encoding");
+    te.toLowerCase();
+    const int contentLen = http.getSize();
+    const bool isChunked = (te.indexOf("chunked") >= 0) || (contentLen < 0);
+
+    VolcAudioJsonParser parser(pcmBuf);
+    NetworkClient *stream = http.getStreamPtr();
+    if (stream != nullptr) {
+        readHttpBodyStream(*stream, isChunked, contentLen, settings_.httpTimeoutMs + 15000,
+                           stopRequested_,
+                           [&](const uint8_t *buf, size_t n) { parser.feed(buf, n); });
+    }
+    parser.finish();
+    http.end();
+
+    if (stopRequested_) {
+        Serial.println("[TTS] Volcengine aborted by user");
+        return false;
+    }
+    if (pcmBuf.samples() == 0) {
+        Serial.printf("[TTS] Volcengine empty audio | diag=%s\n", parser.diag().c_str());
+        outErr = "火山 TTS 未返回音频";
+        return false;
+    }
+
+    const uint32_t dlMs = millis() - t0;
+    const uint32_t audioMs = static_cast<uint32_t>((pcmBuf.samples() * 1000ULL) / sampleRate);
+    Serial.printf("[TTS] Volcengine(%s) dl=%lu ms | play=%lu ms (%lu Hz)\n",
+                  useV1 ? "v1" : "v3",
+                  static_cast<unsigned long>(dlMs),
+                  static_cast<unsigned long>(audioMs),
+                  static_cast<unsigned long>(sampleRate));
+
+    audioOut_->setSampleRate(sampleRate);
+    SyncTextEmitter emitter(text, sampleRate, deltaCb, deltaCtx, settings_.ttsTextSyncSpeed);
+    const bool finished = audioOut_->playPcmBuffer(
+        pcmBuf.data(), pcmBuf.samples(),
+        deltaCb ? SyncTextEmitter::onProgress : nullptr,
+        deltaCb ? &emitter : nullptr);
+    if (finished) {
+        emitter.flushRemaining();
+    } else {
+        Serial.println("[TTS] Playback interrupted");
+    }
+    return finished;
 }
 
 bool TtsEngine::speakGemini(const std::string &text, std::string &outErr,

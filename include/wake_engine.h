@@ -30,6 +30,7 @@ class WakeEngine {
     bool setDetectCore(BaseType_t targetCore);
     BaseType_t detectCore() const { return detectCore_; }
     void setWakeWordEnabled(bool enabled);
+    void setMultiNetPaused(bool paused) { mnPaused_ = paused; }
     void resetVad();
     void setAudioFrameCallback(AudioFrameCallback cb, void *ctx = nullptr);
 
@@ -57,6 +58,7 @@ class WakeEngine {
 
     volatile bool running_ = false;
     volatile bool wakeEnabled_ = true;
+    volatile bool mnPaused_ = false;
     volatile bool mnCleanPending_ = false;
     volatile bool vadResetPending_ = false;
     volatile BaseType_t detectCore_ = 1;

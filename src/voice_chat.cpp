@@ -1,4 +1,5 @@
 #include "voice_chat.h"
+#include "phone_controller.h"
 #include "secrets_gen.h"
 #include "tts_engine.h"
 #include <Arduino.h>
@@ -8,11 +9,29 @@
 #include <WiFiClientSecure.h>
 #include <cJSON.h>
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 #include <math.h>
 #include <mbedtls/base64.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace {
+
+std::string generateUuidV4() {
+    const uint32_t r0 = esp_random();
+    const uint32_t r1 = esp_random();
+    const uint32_t r2 = esp_random();
+    const uint32_t r3 = esp_random();
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%08lx-%04lx-4%03lx-%04lx-%04lx%08lx",
+             static_cast<unsigned long>(r0),
+             static_cast<unsigned long>((r1 >> 16) & 0xFFFF),
+             static_cast<unsigned long>(r1 & 0x0FFF),
+             static_cast<unsigned long>(0x8000 | ((r2 >> 16) & 0x3FFF)),
+             static_cast<unsigned long>(r2 & 0xFFFF),
+             static_cast<unsigned long>(r3));
+    return std::string(buf);
+}
 
 bool isNonEmpty(const char *s) {
     return s != nullptr && s[0] != '\0';
@@ -150,21 +169,27 @@ bool VoiceChat::begin(const AppSettings &settings) {
         }
     }
 
-    eventQueue_ = xQueueCreate(32, sizeof(ChatEvent));
+    eventQueue_ = xQueueCreateWithCaps(24, sizeof(ChatEvent), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (eventQueue_ == nullptr) {
+        Serial.println("[VoiceChat] Failed to create PSRAM eventQueue");
         return false;
     }
 
-    // Pin persistent chat_worker to Core 0 so TTS synthesis/I2S TX never competes with Core 1 DisplayUI
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        workerTaskEntry, "chat_worker", 12288, this, 4, &workerTask_, 0);
+    // Pin persistent chat_worker to Core 0 with PSRAM stack to preserve internal DRAM for Wi-Fi + BLE + TLS
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        workerTaskEntry, "chat_worker", 12288, this, 4, &workerTask_, 0,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS || workerTask_ == nullptr) {
         Serial.println("[VoiceChat] Failed to create persistent worker task");
         return false;
     }
 
-    Serial.printf("[VoiceChat] Worker ready | Free internal heap=%lu B\n",
-                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+    Serial.printf("[VoiceChat] Worker ready | LLM=%s | STT=%s | LocalSTT=%s | IntHeap=%lu B (maxBlk=%lu B)\n",
+                  useVolcLlm() ? "Volcengine" : "Google/OpenAI",
+                  useVolcStt() ? "Volcengine" : "Groq/OpenAI",
+                  hasLocalSttConfig() ? "ON" : "OFF",
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                  static_cast<unsigned long>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
     return true;
 }
 
@@ -201,6 +226,48 @@ bool VoiceChat::hasLocalSttConfig() const {
     return isNonEmpty(SECRET_LOCAL_STT_API_URL);
 }
 
+bool VoiceChat::hasVolcLlmConfig() const {
+    return isNonEmpty(SECRET_VOLC_LLM_API_URL) && isNonEmpty(SECRET_VOLC_LLM_API_KEY) &&
+           isNonEmpty(SECRET_VOLC_LLM_MODEL);
+}
+
+bool VoiceChat::hasDefaultLlmConfig() const {
+    return isNonEmpty(SECRET_LLM_API_URL) && isNonEmpty(SECRET_LLM_API_KEY);
+}
+
+bool VoiceChat::hasVolcSttConfig() const {
+    const char *appId = isNonEmpty(SECRET_VOLC_STT_APP_ID) ? SECRET_VOLC_STT_APP_ID : SECRET_VOLC_APP_ID;
+    const char *token =
+        isNonEmpty(SECRET_VOLC_STT_ACCESS_TOKEN) ? SECRET_VOLC_STT_ACCESS_TOKEN : SECRET_VOLC_ACCESS_TOKEN;
+    return isNonEmpty(appId) && isNonEmpty(token) && isNonEmpty(SECRET_VOLC_STT_API_URL);
+}
+
+bool VoiceChat::hasDefaultSttConfig() const {
+    return isNonEmpty(SECRET_STT_API_URL) && isNonEmpty(SECRET_STT_API_KEY);
+}
+
+bool VoiceChat::useVolcLlm() const {
+    if (settings_.llmProvider == "volcengine") {
+        return true;
+    }
+    if (settings_.llmProvider == "google" || settings_.llmProvider == "gemini" ||
+        settings_.llmProvider == "openai" || settings_.llmProvider == "default") {
+        return false;
+    }
+    return hasVolcLlmConfig();
+}
+
+bool VoiceChat::useVolcStt() const {
+    if (settings_.sttProvider == "volcengine") {
+        return true;
+    }
+    if (settings_.sttProvider == "groq" || settings_.sttProvider == "openai" ||
+        settings_.sttProvider == "default") {
+        return false;
+    }
+    return hasVolcSttConfig();
+}
+
 bool VoiceChat::isSttRateLimited(uint32_t nowMs) {
     if (!settings_.stt429Fallback || !sttRateLimited_) {
         return false;
@@ -226,6 +293,12 @@ void VoiceChat::markSttRateLimited(uint32_t nowMs) {
             Serial.printf("[STT] HTTP 429 -> switching to LOCAL_STT (%s), live_stt paused (%lu s)\n",
                           SECRET_LOCAL_STT_API_URL,
                           static_cast<unsigned long>(settings_.sttFallbackCooldownMs / 1000));
+        } else if (!useVolcStt() && hasVolcSttConfig()) {
+            Serial.printf("[STT] HTTP 429 -> switching to Volcengine STT, live_stt paused (%lu s)\n",
+                          static_cast<unsigned long>(settings_.sttFallbackCooldownMs / 1000));
+        } else if (useVolcStt() && hasDefaultSttConfig()) {
+            Serial.printf("[STT] HTTP 429 -> switching to Groq/OpenAI STT, live_stt paused (%lu s)\n",
+                          static_cast<unsigned long>(settings_.sttFallbackCooldownMs / 1000));
         } else {
             Serial.printf("[STT] HTTP 429 -> switching to Direct Audio LLM, live_stt paused (%lu s)\n",
                           static_cast<unsigned long>(settings_.sttFallbackCooldownMs / 1000));
@@ -234,11 +307,19 @@ void VoiceChat::markSttRateLimited(uint32_t nowMs) {
 }
 
 bool VoiceChat::hasApiConfig() const {
-    if (!isNonEmpty(SECRET_WIFI_SSID) || !isNonEmpty(SECRET_LLM_API_KEY)) {
+    if (!isNonEmpty(SECRET_WIFI_SSID)) {
         return false;
     }
-    if (!settings_.directAudio && !isNonEmpty(SECRET_STT_API_KEY) && !hasLocalSttConfig()) {
+    const bool llmReady = useVolcLlm() ? hasVolcLlmConfig() : hasDefaultLlmConfig();
+    if (!llmReady) {
         return false;
+    }
+    if (!settings_.directAudio) {
+        const bool sttReady =
+            (useVolcStt() ? hasVolcSttConfig() : hasDefaultSttConfig()) || hasLocalSttConfig();
+        if (!sttReady) {
+            return false;
+        }
     }
     return true;
 }
@@ -510,7 +591,8 @@ void VoiceChat::tickListening(uint32_t nowMs) {
     if (isSttRateLimited(nowMs)) {
         return;
     }
-    if (liveSttBusy_ || !isWiFiConnected() || !isNonEmpty(SECRET_STT_API_KEY)) {
+    const bool primarySttReady = useVolcStt() ? hasVolcSttConfig() : hasDefaultSttConfig();
+    if (liveSttBusy_ || !isWiFiConnected() || !primarySttReady) {
         return;
     }
 
@@ -535,7 +617,9 @@ void VoiceChat::tickListening(uint32_t nowMs) {
     lastLiveSttMs_ = nowMs;
     liveSttBusy_ = true;
 
-    BaseType_t ok = xTaskCreatePinnedToCore(liveSttTaskEntry, "live_stt", 8192, this, 3, nullptr, 1);
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        liveSttTaskEntry, "live_stt", 8192, this, 3, nullptr, 1,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS) {
         liveSttBusy_ = false;
         Serial.println("[LiveSTT] Skipped (low internal heap)");
@@ -555,7 +639,7 @@ void VoiceChat::runLiveStt() {
     int httpCode = 0;
     const uint32_t t0 = millis();
 
-    if (transcribeSlice(snap, text, err, false, &httpCode)) {
+    if (transcribePrimary(snap, text, err, &httpCode)) {
         text = trimWhitespace(text);
         if (myEpoch == recordingEpoch_ && !text.empty() && !isHallucination(text)) {
             liveTranscript_ = text;
@@ -738,6 +822,32 @@ void VoiceChat::postDeltaChunked(const std::string &chunk) {
     }
 }
 
+void VoiceChat::finalizeAssistantReply(const std::string &userText, std::string &reply) {
+    reply = trimWhitespace(reply);
+    if (phone_ != nullptr && phone_->isEnabled() && reply.find("<<PHONE:") != std::string::npos) {
+        postEvent(ChatEventType::STATUS, "执行中...");
+        bool allOk = true;
+        std::string actionErr;
+        phone_->extractAndExecute(reply, allOk, actionErr);
+        if (abortRequested_) {
+            return;
+        }
+        if (!allOk && !actionErr.empty()) {
+            reportError(actionErr);
+            return;
+        }
+    }
+
+    const std::string finalReply = reply.empty() ? "好的，已完成" : reply;
+    pushHistory(userText, finalReply);
+
+    if (tts_ == nullptr || !tts_->isConfigured()) {
+        postEvent(ChatEventType::ASSISTANT_MESSAGE, finalReply);
+    } else {
+        speakReplyIfReady(finalReply, true);
+    }
+}
+
 void VoiceChat::runDirectAudioTurn(const char *fallbackErrMsg) {
     postEvent(ChatEventType::STATUS, "思考中...");
     std::string userText;
@@ -753,11 +863,10 @@ void VoiceChat::runDirectAudioTurn(const char *fallbackErrMsg) {
         }
     } else if (!abortRequested_) {
         Serial.printf("[DirectAudio] U=\"%s\" | AI=\"%s\"\n", userText.c_str(), reply.c_str());
-        if (!settings_.llmStream && (tts_ == nullptr || !tts_->isConfigured())) {
-            if (!userText.empty()) postEvent(ChatEventType::USER_MESSAGE, userText);
-            postEvent(ChatEventType::ASSISTANT_MESSAGE, reply.empty() ? "收到" : reply);
+        if (!userText.empty() && (tts_ == nullptr || !tts_->isConfigured())) {
+            postEvent(ChatEventType::USER_MESSAGE, userText);
         }
-        speakReplyIfReady(reply.empty() ? "收到" : reply, true);
+        finalizeAssistantReply(userText, reply);
     }
     if (!abortRequested_) {
         postEvent(ChatEventType::DONE);
@@ -794,10 +903,13 @@ void VoiceChat::runWorker() {
     }
 
     const bool sttLimited = isSttRateLimited(millis());
-    const bool useLocalDirectly =
-        hasLocalSttConfig() && (sttLimited || !isNonEmpty(SECRET_STT_API_KEY));
+    const bool primarySttVolc = useVolcStt();
+    const bool primarySttReady = primarySttVolc ? hasVolcSttConfig() : hasDefaultSttConfig();
+    const bool hasAltCloudStt = primarySttVolc ? hasDefaultSttConfig() : hasVolcSttConfig();
+    const bool useLocalDirectly = hasLocalSttConfig() && (sttLimited || !primarySttReady);
+    const bool useAltCloudDirectly = !useLocalDirectly && sttLimited && hasAltCloudStt;
 
-    if (settings_.directAudio || (sttLimited && !hasLocalSttConfig())) {
+    if (settings_.directAudio || (sttLimited && !hasLocalSttConfig() && !hasAltCloudStt)) {
         runDirectAudioTurn(sttLimited ? "语音识别请求超限，请稍后再试" : nullptr);
         return;
     }
@@ -821,21 +933,54 @@ void VoiceChat::runWorker() {
                 }
                 Serial.printf("[LocalSTT] (%lu ms) %s\n",
                               static_cast<unsigned long>(millis() - tStt), userText.c_str());
+            } else if (hasAltCloudStt) {
+                std::string altErr;
+                int altCode = 0;
+                const bool altOk = primarySttVolc
+                                       ? transcribeSlice(totalSamples, finalText, altErr, false, &altCode)
+                                       : transcribeSliceVolcengine(totalSamples, finalText, altErr, &altCode);
+                if (altOk) {
+                    finalText = trimWhitespace(finalText);
+                    if (!finalText.empty() && !isHallucination(finalText)) {
+                        userText = finalText;
+                    }
+                    Serial.printf("[AltSTT] (%lu ms) %s\n",
+                                  static_cast<unsigned long>(millis() - tStt), userText.c_str());
+                } else if (userText.empty()) {
+                    runDirectAudioTurn("本地语音识别未连接，请稍后再试");
+                    return;
+                }
             } else if (userText.empty()) {
-                // Local LAN STT server offline/unreachable -> cascade seamlessly to Direct Audio
                 Serial.println("[LocalSTT] Unreachable, cascading to Direct Audio LLM");
                 runDirectAudioTurn("本地语音识别未连接，请稍后再试");
                 return;
             }
-        } else if (transcribeSlice(totalSamples, finalText, errMsg, false, &httpCode)) {
+        } else if (useAltCloudDirectly) {
+            const bool altOk = primarySttVolc
+                                   ? transcribeSlice(totalSamples, finalText, errMsg, false, &httpCode)
+                                   : transcribeSliceVolcengine(totalSamples, finalText, errMsg, &httpCode);
+            if (altOk) {
+                finalText = trimWhitespace(finalText);
+                if (!finalText.empty() && !isHallucination(finalText)) {
+                    userText = finalText;
+                }
+                Serial.printf("[AltSTT] (%lu ms) %s\n",
+                              static_cast<unsigned long>(millis() - tStt), userText.c_str());
+            } else if (userText.empty()) {
+                runDirectAudioTurn("语音识别请求超限，请稍后再试");
+                return;
+            }
+        } else if (transcribePrimary(totalSamples, finalText, errMsg, &httpCode)) {
             finalText = trimWhitespace(finalText);
             if (!finalText.empty() && !isHallucination(finalText)) {
                 userText = finalText;
             }
-            Serial.printf("[STT] (%lu ms) %s\n",
+            Serial.printf("[STT:%s] (%lu ms) %s\n",
+                          primarySttVolc ? "Volc" : "OpenAI",
                           static_cast<unsigned long>(millis() - tStt), userText.c_str());
         } else if (httpCode == 429 && settings_.stt429Fallback) {
-            // Immediate same-turn recovery from HTTP 429: try LOCAL_STT first, then Direct Audio
+            // Immediate same-turn recovery from HTTP 429: LOCAL_STT -> Alternate Cloud STT -> Direct Audio
+            bool recovered = false;
             if (hasLocalSttConfig()) {
                 std::string localErr;
                 int localCode = 0;
@@ -847,12 +992,27 @@ void VoiceChat::runWorker() {
                     }
                     Serial.printf("[LocalSTT-429] (%lu ms) %s\n",
                                   static_cast<unsigned long>(millis() - tLocal), userText.c_str());
-                } else {
-                    Serial.println("[LocalSTT-429] Failed, cascading to Direct Audio LLM");
-                    runDirectAudioTurn("语音识别请求超限，且本地识别未连接");
-                    return;
+                    recovered = true;
                 }
-            } else {
+            }
+            if (!recovered && hasAltCloudStt) {
+                std::string altErr;
+                int altCode = 0;
+                const uint32_t tAlt = millis();
+                const bool altOk = primarySttVolc
+                                       ? transcribeSlice(totalSamples, finalText, altErr, false, &altCode)
+                                       : transcribeSliceVolcengine(totalSamples, finalText, altErr, &altCode);
+                if (altOk) {
+                    finalText = trimWhitespace(finalText);
+                    if (!finalText.empty() && !isHallucination(finalText)) {
+                        userText = finalText;
+                    }
+                    Serial.printf("[AltSTT-429] (%lu ms) %s\n",
+                                  static_cast<unsigned long>(millis() - tAlt), userText.c_str());
+                    recovered = true;
+                }
+            }
+            if (!recovered) {
                 runDirectAudioTurn("语音识别请求超限，请稍后再试");
                 return;
             }
@@ -902,11 +1062,7 @@ void VoiceChat::runWorker() {
 
     reply = trimWhitespace(reply);
     Serial.printf("[LLM] %s\n", reply.c_str());
-    const std::string finalReply = reply.empty() ? "收到" : reply;
-    if (!settings_.llmStream && (tts_ == nullptr || !tts_->isConfigured())) {
-        postEvent(ChatEventType::ASSISTANT_MESSAGE, finalReply);
-    }
-    speakReplyIfReady(finalReply, true);
+    finalizeAssistantReply(userText, reply);
     if (!abortRequested_) {
         postEvent(ChatEventType::DONE);
     }
@@ -994,6 +1150,167 @@ uint8_t *VoiceChat::buildWavPsram(size_t sampleCount, size_t &outWavBytes, uint3
         memcpy(dstPcm, pcmBuf_, pcmBytes);
     }
     return wav;
+}
+
+bool VoiceChat::transcribePrimary(size_t sampleCount, std::string &outText, std::string &outErr,
+                                  int *outHttpCode) {
+    if (useVolcStt()) {
+        return transcribeSliceVolcengine(sampleCount, outText, outErr, outHttpCode);
+    }
+    return transcribeSlice(sampleCount, outText, outErr, false, outHttpCode);
+}
+
+bool VoiceChat::transcribeSliceVolcengine(size_t sampleCount, std::string &outText,
+                                          std::string &outErr, int *outHttpCode) {
+    if (outHttpCode != nullptr) {
+        *outHttpCode = 0;
+    }
+    const char *url = SECRET_VOLC_STT_API_URL;
+    const char *appId = isNonEmpty(SECRET_VOLC_STT_APP_ID) ? SECRET_VOLC_STT_APP_ID : SECRET_VOLC_APP_ID;
+    const char *token =
+        isNonEmpty(SECRET_VOLC_STT_ACCESS_TOKEN) ? SECRET_VOLC_STT_ACCESS_TOKEN : SECRET_VOLC_ACCESS_TOKEN;
+    const char *resourceId =
+        isNonEmpty(SECRET_VOLC_STT_RESOURCE_ID) ? SECRET_VOLC_STT_RESOURCE_ID : "volc.bigasr.auc_turbo";
+
+    if (!isNonEmpty(url) || !isNonEmpty(appId) || !isNonEmpty(token)) {
+        outErr = "未配置火山语音识别凭证";
+        return false;
+    }
+
+    size_t wavBytes = 0;
+    uint32_t wavRate = 16000;
+    uint8_t *wav = buildWavPsram(sampleCount, wavBytes, wavRate);
+    if (wav == nullptr) {
+        outErr = "未录到有效声音";
+        return false;
+    }
+
+    const size_t b64Cap = ((wavBytes + 2) / 3) * 4 + 4;
+    unsigned char *b64 = static_cast<unsigned char *>(
+        heap_caps_malloc(b64Cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (b64 == nullptr) {
+        heap_caps_free(wav);
+        outErr = "内存不足";
+        return false;
+    }
+
+    size_t b64Len = 0;
+    const int rc = mbedtls_base64_encode(b64, b64Cap, &b64Len, wav, wavBytes);
+    heap_caps_free(wav);
+    if (rc != 0) {
+        heap_caps_free(b64);
+        outErr = "音频编码失败";
+        return false;
+    }
+    b64[b64Len] = '\0';
+
+    // Assemble JSON payload directly in PSRAM to avoid duplicating large base64 strings on internal heap
+    static constexpr const char *kPrefix =
+        "{\"user\":{\"uid\":\"pocketai_esp32s3\"},\"audio\":{\"format\":\"wav\",\"data\":\"";
+    static constexpr const char *kSuffix =
+        "\"},\"request\":{\"model_name\":\"bigmodel\",\"enable_itn\":true,\"enable_punc\":true}}";
+    const size_t prefixLen = strlen(kPrefix);
+    const size_t suffixLen = strlen(kSuffix);
+    const size_t bodyLen = prefixLen + b64Len + suffixLen;
+
+    uint8_t *body = static_cast<uint8_t *>(
+        heap_caps_malloc(bodyLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (body == nullptr) {
+        heap_caps_free(b64);
+        outErr = "内存不足";
+        return false;
+    }
+    memcpy(body, kPrefix, prefixLen);
+    memcpy(body + prefixLen, b64, b64Len);
+    memcpy(body + prefixLen + b64Len, kSuffix, suffixLen);
+    heap_caps_free(b64);
+
+    HTTPClient http;
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    const char *headerKeys[] = {"X-Api-Status-Code", "X-Api-Message"};
+    bool begun = false;
+    if (isHttps(url)) {
+        tlsClient.setInsecure();
+        tlsClient.setTimeout(settings_.httpTimeoutMs);
+        tlsClient.setHandshakeTimeout(12);
+        begun = http.begin(tlsClient, url);
+    } else {
+        begun = http.begin(plainClient, url);
+    }
+
+    if (!begun) {
+        heap_caps_free(body);
+        outErr = "无法连接火山语音识别服务";
+        return false;
+    }
+
+    const std::string reqId = generateUuidV4();
+    http.collectHeaders(headerKeys, 2);
+    http.setConnectTimeout(10000);
+    http.setTimeout(settings_.httpTimeoutMs);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Api-App-Key", appId);
+    http.addHeader("X-Api-Access-Key", token);
+    http.addHeader("X-Api-Resource-Id", resourceId);
+    http.addHeader("X-Api-Request-Id", reqId.c_str());
+    http.addHeader("X-Api-Sequence", "-1");
+
+    const int code = http.POST(body, bodyLen);
+    heap_caps_free(body);
+    if (outHttpCode != nullptr) {
+        *outHttpCode = code;
+    }
+
+    if (code <= 0) {
+        Serial.printf("[VolcSTT] HTTP error: %s\n", http.errorToString(code).c_str());
+        http.end();
+        outErr = "语音识别网络超时，请再说一次";
+        return false;
+    }
+
+    const String apiStatus = http.header("X-Api-Status-Code");
+    const String apiMsg = http.header("X-Api-Message");
+    const String resp = http.getString();
+    http.end();
+
+    if (code < 200 || code >= 300) {
+        Serial.printf("[VolcSTT] HTTP %d | status=%s | msg=%s | body=%s\n",
+                      code, apiStatus.c_str(), apiMsg.c_str(), resp.c_str());
+        if (code == 429) {
+            markSttRateLimited(millis());
+        }
+        outErr = "语音识别接口错误，错误码 " + std::to_string(code);
+        return false;
+    }
+
+    if (apiStatus.length() > 0 && apiStatus != "20000000") {
+        Serial.printf("[VolcSTT] API status=%s | msg=%s | body=%s\n",
+                      apiStatus.c_str(), apiMsg.c_str(), resp.c_str());
+        if (apiStatus == "45000030" || apiStatus == "45000292") {
+            if (outHttpCode != nullptr) *outHttpCode = 429;
+            markSttRateLimited(millis());
+        }
+        outErr = "语音识别服务异常，请稍后再试";
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(resp.c_str());
+    if (root == nullptr) {
+        outErr = "语音识别结果解析失败";
+        return false;
+    }
+
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
+    const cJSON *txt = result ? cJSON_GetObjectItemCaseSensitive(result, "text") : nullptr;
+    if (!txt) {
+        txt = cJSON_GetObjectItemCaseSensitive(root, "text");
+    }
+    if (txt && cJSON_IsString(txt) && txt->valuestring) {
+        outText = txt->valuestring;
+    }
+    cJSON_Delete(root);
+    return true;
 }
 
 bool VoiceChat::transcribeSlice(size_t sampleCount, std::string &outText, std::string &outErr,
@@ -1345,20 +1662,30 @@ finish_stream:
     return !ctx.assistantReply.empty();
 }
 
-bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamContext &ctx, std::string &outErr) {
+bool VoiceChat::executeLlmPost(const char *url, const char *apiKey, const char *payload,
+                               size_t payloadLen, StreamContext &ctx, std::string &outErr,
+                               int *outHttpCode, std::string *outErrorBody) {
+    if (outHttpCode != nullptr) *outHttpCode = 0;
+    if (outErrorBody != nullptr) outErrorBody->clear();
+
+    if (!isNonEmpty(url) || !isNonEmpty(apiKey)) {
+        outErr = "未配置大模型接口密钥";
+        return false;
+    }
+
     HTTPClient http;
     WiFiClient plainClient;
     WiFiClientSecure tlsClient;
     const char *headerKeys[] = {"Transfer-Encoding"};
 
     bool begun = false;
-    if (isHttps(SECRET_LLM_API_URL)) {
+    if (isHttps(url)) {
         tlsClient.setInsecure();
         tlsClient.setTimeout(settings_.httpTimeoutMs);
         tlsClient.setHandshakeTimeout(12);
-        begun = http.begin(tlsClient, SECRET_LLM_API_URL);
+        begun = http.begin(tlsClient, url);
     } else {
-        begun = http.begin(plainClient, SECRET_LLM_API_URL);
+        begun = http.begin(plainClient, url);
     }
     if (!begun) {
         outErr = "无法连接大模型服务";
@@ -1369,13 +1696,14 @@ bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamCon
     http.setConnectTimeout(10000);
     http.setAcceptEncoding("identity");
     http.setTimeout(settings_.httpTimeoutMs);
-    http.addHeader("Authorization", String("Bearer ") + SECRET_LLM_API_KEY);
+    http.addHeader("Authorization", String("Bearer ") + apiKey);
     http.addHeader("Content-Type", "application/json");
     if (settings_.llmStream) {
         http.addHeader("Accept", "text/event-stream");
     }
 
     const int code = http.POST(reinterpret_cast<uint8_t *>(const_cast<char *>(payload)), payloadLen);
+    if (outHttpCode != nullptr) *outHttpCode = code;
 
     if (code <= 0) {
         Serial.printf("[LLM] HTTP error: %s\n", http.errorToString(code).c_str());
@@ -1387,6 +1715,7 @@ bool VoiceChat::executeLlmPost(const char *payload, size_t payloadLen, StreamCon
     if (code < 200 || code >= 300) {
         const String resp = http.getString();
         Serial.printf("[LLM] HTTP %d: %s\n", code, resp.c_str());
+        if (outErrorBody != nullptr) *outErrorBody = resp.c_str();
         http.end();
         outErr = "大模型接口错误，错误码 " + std::to_string(code);
         return false;
@@ -1483,6 +1812,9 @@ bool VoiceChat::queryLLMDirectAudio(std::string &outUserText, std::string &outRe
 
     cJSON *messages = cJSON_AddArrayToObject(req, "messages");
     std::string sysPrompt = settings_.systemPrompt;
+    if (phone_ != nullptr && phone_->isEnabled()) {
+        sysPrompt += phone_->buildPromptAppendix();
+    }
     sysPrompt += " 收到语音时，先在第一行严格输出「U:用户原话转写」，换行后再直接输出小智的简洁回复；如果没听清则第一行输出「U:」，第二行提示没听清。";
     cJSON *sysMsg = cJSON_CreateObject();
     cJSON_AddStringToObject(sysMsg, "role", "system");
@@ -1517,55 +1849,74 @@ bool VoiceChat::queryLLMDirectAudio(std::string &outUserText, std::string &outRe
 
     StreamContext ctx;
     ctx.directAudio = true;
-    ctx.deferDisplay = (tts_ != nullptr && tts_->isConfigured());
+    ctx.deferDisplay = (tts_ != nullptr && tts_->isConfigured()) || (phone_ != nullptr && phone_->isEnabled());
     ctx.startMs = millis();
-    const bool ok = executeLlmPost(payload, strlen(payload), ctx, outErr);
+    const bool ok = executeLlmPost(SECRET_LLM_API_URL, SECRET_LLM_API_KEY, payload, strlen(payload),
+                                   ctx, outErr);
     cJSON_free(payload);
 
     outUserText = trimWhitespace(ctx.userTranscript);
     outReply = trimWhitespace(ctx.assistantReply);
-    if (ok) {
-        pushHistory(outUserText, outReply);
-    }
     return ok;
 }
 
 bool VoiceChat::queryLLM(const std::string &userText, std::string &outReply, std::string &outErr) {
-    cJSON *req = cJSON_CreateObject();
-    cJSON_AddStringToObject(req, "model", SECRET_LLM_MODEL);
-    if (settings_.llmStream) {
-        cJSON_AddBoolToObject(req, "stream", true);
-    }
-    if (settings_.llmDisableThinking &&
-        urlContains(SECRET_LLM_API_URL, "generativelanguage.googleapis.com")) {
-        cJSON *extra = cJSON_AddObjectToObject(req, "extra_body");
-        cJSON *google = cJSON_AddObjectToObject(extra, "google");
-        cJSON *tcfg = cJSON_AddObjectToObject(google, "thinking_config");
-        cJSON_AddNumberToObject(tcfg, "thinking_budget", 0);
-    }
+    const bool isVolc = useVolcLlm();
+    const char *llmUrl = isVolc ? SECRET_VOLC_LLM_API_URL : SECRET_LLM_API_URL;
+    const char *llmKey = isVolc ? SECRET_VOLC_LLM_API_KEY : SECRET_LLM_API_KEY;
+    const char *llmModel = isVolc ? SECRET_VOLC_LLM_MODEL : SECRET_LLM_MODEL;
 
-    cJSON *messages = cJSON_AddArrayToObject(req, "messages");
-    if (!settings_.systemPrompt.empty()) {
-        cJSON *sysMsg = cJSON_CreateObject();
-        cJSON_AddStringToObject(sysMsg, "role", "system");
-        cJSON_AddStringToObject(sysMsg, "content", settings_.systemPrompt.c_str());
-        cJSON_AddItemToArray(messages, sysMsg);
-    }
+    auto buildPayload = [&](bool includeVolcThinking) -> char * {
+        cJSON *req = cJSON_CreateObject();
+        cJSON_AddStringToObject(req, "model", llmModel);
+        if (settings_.llmStream) {
+            cJSON_AddBoolToObject(req, "stream", true);
+        }
+        if (settings_.llmDisableThinking) {
+            if (urlContains(llmUrl, "generativelanguage.googleapis.com")) {
+                cJSON *extra = cJSON_AddObjectToObject(req, "extra_body");
+                cJSON *google = cJSON_AddObjectToObject(extra, "google");
+                cJSON *tcfg = cJSON_AddObjectToObject(google, "thinking_config");
+                cJSON_AddNumberToObject(tcfg, "thinking_budget", 0);
+            } else if (includeVolcThinking && urlContains(llmUrl, "volces.com")) {
+                cJSON *thinking = cJSON_AddObjectToObject(req, "thinking");
+                cJSON_AddStringToObject(thinking, "type", "disabled");
+            }
+        }
 
-    for (const auto &turn : history_) {
-        cJSON *m = cJSON_CreateObject();
-        cJSON_AddStringToObject(m, "role", turn.role.c_str());
-        cJSON_AddStringToObject(m, "content", turn.content.c_str());
-        cJSON_AddItemToArray(messages, m);
-    }
+        cJSON *messages = cJSON_AddArrayToObject(req, "messages");
+        std::string sysPrompt = settings_.systemPrompt;
+        if (phone_ != nullptr && phone_->isEnabled()) {
+            sysPrompt += phone_->buildPromptAppendix();
+        }
+        if (!sysPrompt.empty()) {
+            cJSON *sysMsg = cJSON_CreateObject();
+            cJSON_AddStringToObject(sysMsg, "role", "system");
+            cJSON_AddStringToObject(sysMsg, "content", sysPrompt.c_str());
+            cJSON_AddItemToArray(messages, sysMsg);
+        }
 
-    cJSON *usrMsg = cJSON_CreateObject();
-    cJSON_AddStringToObject(usrMsg, "role", "user");
-    cJSON_AddStringToObject(usrMsg, "content", userText.c_str());
-    cJSON_AddItemToArray(messages, usrMsg);
+        for (const auto &turn : history_) {
+            cJSON *m = cJSON_CreateObject();
+            cJSON_AddStringToObject(m, "role", turn.role.c_str());
+            cJSON_AddStringToObject(m, "content", turn.content.c_str());
+            cJSON_AddItemToArray(messages, m);
+        }
 
-    char *payload = cJSON_PrintUnformatted(req);
-    cJSON_Delete(req);
+        cJSON *usrMsg = cJSON_CreateObject();
+        cJSON_AddStringToObject(usrMsg, "role", "user");
+        cJSON_AddStringToObject(usrMsg, "content", userText.c_str());
+        cJSON_AddItemToArray(messages, usrMsg);
+
+        char *out = cJSON_PrintUnformatted(req);
+        cJSON_Delete(req);
+        return out;
+    };
+
+    const bool deferDisp =
+        (tts_ != nullptr && tts_->isConfigured()) || (phone_ != nullptr && phone_->isEnabled());
+    const bool tryVolcThinking = isVolc && settings_.llmDisableThinking && !volcThinkingUnsupported_;
+    char *payload = buildPayload(tryVolcThinking);
     if (payload == nullptr) {
         outErr = "请求构造失败";
         return false;
@@ -1573,14 +1924,28 @@ bool VoiceChat::queryLLM(const std::string &userText, std::string &outReply, std
 
     StreamContext ctx;
     ctx.directAudio = false;
-    ctx.deferDisplay = (tts_ != nullptr && tts_->isConfigured());
+    ctx.deferDisplay = deferDisp;
     ctx.startMs = millis();
-    const bool ok = executeLlmPost(payload, strlen(payload), ctx, outErr);
+    int httpCode = 0;
+    std::string errBody;
+    bool ok = executeLlmPost(llmUrl, llmKey, payload, strlen(payload), ctx, outErr, &httpCode, &errBody);
     cJSON_free(payload);
 
-    outReply = trimWhitespace(ctx.assistantReply);
-    if (ok) {
-        pushHistory(userText, outReply);
+    // Non-thinking Doubao models reject the "thinking" field with HTTP 400 -> cache and retry once cleanly
+    if (!ok && tryVolcThinking && httpCode == 400 && errBody.find("thinking") != std::string::npos) {
+        volcThinkingUnsupported_ = true;
+        Serial.println("[LLM] Volcengine model does not use thinking param, retrying without it");
+        payload = buildPayload(false);
+        if (payload != nullptr) {
+            ctx = StreamContext();
+            ctx.directAudio = false;
+            ctx.deferDisplay = deferDisp;
+            ctx.startMs = millis();
+            ok = executeLlmPost(llmUrl, llmKey, payload, strlen(payload), ctx, outErr);
+            cJSON_free(payload);
+        }
     }
+
+    outReply = trimWhitespace(ctx.assistantReply);
     return ok;
 }

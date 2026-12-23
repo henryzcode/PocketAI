@@ -95,7 +95,7 @@
 | 字段名 | 类型 | 默认值 | 取值范围 / 规范 | 用处与说明 |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | `true` | `true` / `false` | 语音播报总开关。设为 `false` 时不初始化功放，仅通过屏幕流式字幕回复。 |
-| `provider` | `string` | `"local"` | `"local"` / `"cloud"` / `"auto"` | TTS 引擎选择：<br>• `"local"`：纯本地离线 ESP-TTS（小乐音库，零延迟、免流量，**推荐**）<br>• `"cloud"`：仅使用云端 TTS（Gemini 或 OpenAI 兼容接口）<br>• `"auto"`：联网且已配云端密钥时优先云端，失败或断网自动回退本地离线 TTS。<br>注：错误语音报错始终优先走本地离线 ESP-TTS。 |
+| `provider` | `string` | `"volcengine"` | `"local"` / `"volcengine"` / `"google"` / `"openai"` / `"cloud"` / `"auto"` | TTS 引擎选择：<br>• `"volcengine"`：优先使用火山引擎豆包语音合成（自动兼容 V3 单向流式与 V1 经典接口），未填凭证/断网/失败时自动回退本地离线 ESP-TTS<br>• `"local"`：纯本地离线 ESP-TTS（小乐音库，零延迟、免流量）<br>• `"google"` / `"openai"`：指定使用 Google Gemini 或 OpenAI 兼容云端 TTS（失败自动回退本地）<br>• `"auto"`：按“火山 → Gemini/OpenAI → 本地”顺序自动选择已配置的通道<br>• `"cloud"`：仅云端，不回退本地。<br>注：错误语音报错始终优先走本地离线 ESP-TTS。 |
 | `local_partition` | `string` | `"spiffs"` | 分区表中的分区名 | 存放 `esp_tts_voice_data_xiaole.dat`（`0x610000`）的 Flash 分区名。 |
 | `local_speed` | `int` | `3` | `0` ~ `5`（整数） | 本地 ESP-TTS 基准语速档位（`0` 最慢，`5` 最快，`3` 为实测自然基准）。当 `speech_speed == 1.0` 时直接使用该档位。 |
 | `speech_speed` | `float` | `1.0` | `0.5` ~ `2.0`（浮点倍率） | **全局语速倍率**（越大越快，超限会被固件自动钳位到 `0.5`~`2.0`）：<br>• 本地 ESP-TTS：基于 `local_speed` 按音节耗时表自动映射至最接近的原生变速档位（变速不变调）<br>• OpenAI TTS：直接作为请求体 `"speed"` 参数发送<br>• Gemini TTS：自动追加对应语速提示词。 |
@@ -116,6 +116,8 @@
 
 | 字段名 | 类型 | 默认值 | 取值范围 / 规范 | 用处与说明 |
 | --- | --- | --- | --- | --- |
+| `llm_provider` | `string` | `"auto"` | `"auto"` / `"volcengine"` / `"google"` / `"openai"` | 大模型 API 通道选择：<br>• `"auto"`：若 `.env` 已填 `VOLC_LLM_API_KEY` + `VOLC_LLM_MODEL` 则自动走火山方舟，否则走 `LLM_*`（Google Gemini / OpenAI）<br>• `"volcengine"`：强制使用火山方舟通道（`VOLC_LLM_*`）<br>• `"google"` / `"openai"`：强制使用 `LLM_*` 通道（即使 `.env` 里也存了火山密钥）。 |
+| `stt_provider` | `string` | `"auto"` | `"auto"` / `"volcengine"` / `"groq"` / `"openai"` | 语音识别 API 通道选择：<br>• `"auto"`：若 `.env` 已填 `VOLC_APP_ID` + `VOLC_ACCESS_TOKEN` 则自动走火山豆包极速版 Flash ASR，否则走 `STT_*`（Groq / OpenAI Whisper）<br>• `"volcengine"`：强制使用火山语音识别通道<br>• `"groq"` / `"openai"`：强制使用 `STT_*` 通道（遇到 429 时若另一通道已配凭证还可自动跨通道兜底）。 |
 | `assistant_name` | `string` | `"小智"` | 任意 UTF-8 字符串 | 助手名称标识。 |
 | `greeting` | `string` | `"你好！我是小智，你的AI助手"` | 建议 ≤ 24 字 | 开机欢迎语，用于屏幕字幕与开机 TTS 播报。 |
 | `system_prompt` | `string` | `"你是小智，用户的随身AI助手..."` | 任意 UTF-8 字符串 | 发送给大模型的系统角色设定。建议保留“控制在 60 字以内、不用 Markdown 和表情符号”的约束，既符合便携语音交互习惯，也避免屏幕字幕过长或本地 TTS 读出符号。 |
@@ -151,6 +153,22 @@
 | --- | --- | --- | --- | --- |
 | `wifi_timeout_ms` | `int` | `8000` | `3000` ~ `20000`（ms） | 开机等待连接 2.4 GHz Wi-Fi 的最长阻塞时间。超时后进入离线待机（并语音提示断网），Wi-Fi 仍在后台自动重连。 |
 | `http_timeout_ms` | `int` | `20000` | `8000` ~ `45000`（ms） | STT / LLM / 云端 TTS 单次 HTTP(S) 请求超时时间。若使用境外接口延迟偏高，可适当调大至 `25000` ~ `30000`。 |
+
+---
+
+## 9. `phone` — 语音控制手机（iPhone BLE 键鼠 + Android 无线 ADB）
+
+对应模块：`src/phone_controller.cpp`、`src/ble_hid_controller.cpp`、`src/adb_client.cpp`。
+
+| 字段名 | 类型 | 默认值 | 取值范围 / 规范 | 用处与说明 |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | `true` | `true` / `false` | 手机语音控制总开关。关闭时不广播 BLE、不注入控制提示词。 |
+| `default_target` | `string` | `"auto"` | `"auto"` / `"iphone"` / `"android"` | 默认控制目标：<br>• `"auto"`：若 iPhone 蓝牙已连接则控制 iPhone，否则若已配置 `ANDROID_ADB_HOST` 则控制 Android<br>• `"iphone"` / `"android"`：固定目标（也可随时语音说“切换控制安卓/苹果”动态切换）。 |
+| `ble_enabled` | `bool` | `true` | `true` / `false` | 是否开启 BLE HID 复合键鼠（键盘 + 鼠标 + 媒体键），供 iPhone 蓝牙配对控制。 |
+| `ble_name` | `string` | `"PocketAI"` | ≤ 16 字节 ASCII | iPhone 蓝牙搜索列表中显示的设备名称。 |
+| `adb_enabled` | `bool` | `true` | `true` / `false` | 是否开启 Android 局域网无线 ADB 客户端（手机 IP 填在 `.env` 的 `ANDROID_ADB_HOST`）。 |
+| `adb_port` | `int` | `5555` | `1` ~ `65535` | Android 无线 ADB 默认端口（`adb tcpip 5555`；可由 `.env` 中 `ANDROID_ADB_PORT` 覆盖）。 |
+| `adb_timeout_ms` | `int` | `4000` | `1000` ~ `20000`（ms） | Android ADB 连接与单条命令执行超时时间。 |
 
 ---
 

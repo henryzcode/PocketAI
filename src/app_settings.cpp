@@ -125,6 +125,8 @@ bool AppSettings::load() {
     ttsSpeakGreeting = getBool(tts, "speak_greeting", ttsSpeakGreeting);
 
     const cJSON *chat = cJSON_GetObjectItemCaseSensitive(root, "chat");
+    llmProvider = getString(chat, "llm_provider", llmProvider);
+    sttProvider = getString(chat, "stt_provider", sttProvider);
     assistantName = getString(chat, "assistant_name", assistantName);
     greeting = getString(chat, "greeting", greeting);
     systemPrompt = getString(chat, "system_prompt", systemPrompt);
@@ -147,6 +149,20 @@ bool AppSettings::load() {
     const cJSON *net = cJSON_GetObjectItemCaseSensitive(root, "network");
     wifiTimeoutMs = static_cast<uint32_t>(getInt(net, "wifi_timeout_ms", wifiTimeoutMs));
     httpTimeoutMs = static_cast<uint32_t>(getInt(net, "http_timeout_ms", httpTimeoutMs));
+
+    const cJSON *phone = cJSON_GetObjectItemCaseSensitive(root, "phone");
+    phoneEnabled = getBool(phone, "enabled", phoneEnabled);
+    phoneDefaultTarget = getString(phone, "default_target", phoneDefaultTarget);
+    phoneBleEnabled = getBool(phone, "ble_enabled", phoneBleEnabled);
+    phoneBleName = getString(phone, "ble_name", phoneBleName);
+    phoneAdbEnabled = getBool(phone, "adb_enabled", phoneAdbEnabled);
+    int adbPort = getInt(phone, "adb_port", phoneAdbPort);
+    if (adbPort < 1 || adbPort > 65535) adbPort = 5555;
+    phoneAdbPort = static_cast<uint16_t>(adbPort);
+    int adbTimeout = getInt(phone, "adb_timeout_ms", static_cast<int>(phoneAdbTimeoutMs));
+    if (adbTimeout < 1000) adbTimeout = 1000;
+    if (adbTimeout > 20000) adbTimeout = 20000;
+    phoneAdbTimeoutMs = static_cast<uint32_t>(adbTimeout);
 
     cJSON_Delete(root);
     Serial.printf("[Settings] Loaded | gain=%u | ns=%d(m%d) | hpf=%d | vad_m=%d | sil=%lums\n",
