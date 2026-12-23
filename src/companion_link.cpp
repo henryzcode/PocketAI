@@ -945,12 +945,16 @@ void CompanionLink::spkTaskEntry(void *arg) {
 void CompanionLink::runSpkLoop() {
     int16_t pcmBuf[512];
     uint32_t configuredSr = 0;
+    bool prebuffered = false;
+    bool fadeInPending = false;
 
     while (true) {
         if (!ttsStreamOpen_ || !audioOut_ || !audioOut_->isReady()) {
             if (spkActive_) {
                 spkActive_ = false;
             }
+            prebuffered = false;
+            fadeInPending = false;
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
@@ -959,6 +963,8 @@ void CompanionLink::runSpkLoop() {
             clearDownlink();
             ttsStreamOpen_ = false;
             ttsEndReceived_ = false;
+            prebuffered = false;
+            fadeInPending = false;
             if (spkActive_) {
                 audioOut_->writeSilenceMs(20);
                 spkActive_ = false;
@@ -972,10 +978,33 @@ void CompanionLink::runSpkLoop() {
             configuredSr = wantSr;
         }
 
+        // Pre-buffer ~160 ms of PCM before feeding I2S so Wi-Fi jitter never causes DMA underrun clicks
+        if (!prebuffered) {
+            const size_t targetBytes = (wantSr * sizeof(int16_t) * 160U) / 1000U;
+            portENTER_CRITICAL(&ringMux_);
+            const size_t avail = ringAvailable(downHead_, downTail_, DOWNLINK_RING_BYTES);
+            portEXIT_CRITICAL(&ringMux_);
+            if (avail < targetBytes && !ttsEndReceived_) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            prebuffered = true;
+            fadeInPending = true;
+        }
+
         const size_t bytesRead = readDownlink(reinterpret_cast<uint8_t *>(pcmBuf), sizeof(pcmBuf));
         if (bytesRead >= 2) {
+            const size_t samples = bytesRead / sizeof(int16_t);
+            if (fadeInPending) {
+                const size_t fadeN = (samples < 80) ? samples : 80;
+                for (size_t i = 0; i < fadeN; ++i) {
+                    pcmBuf[i] = static_cast<int16_t>((static_cast<int32_t>(pcmBuf[i]) * static_cast<int32_t>(i)) /
+                                                     static_cast<int32_t>(fadeN));
+                }
+                fadeInPending = false;
+            }
             spkActive_ = true;
-            audioOut_->writePcm16(pcmBuf, bytesRead / sizeof(int16_t), 300);
+            audioOut_->writePcm16(pcmBuf, samples, 300);
         } else if (ttsEndReceived_) {
             // Drain DMA tail cleanly with short silence, then mark TTS complete
             if (spkActive_) {
@@ -984,6 +1013,7 @@ void CompanionLink::runSpkLoop() {
             spkActive_ = false;
             ttsStreamOpen_ = false;
             ttsEndReceived_ = false;
+            prebuffered = false;
         } else {
             vTaskDelay(pdMS_TO_TICKS(5));
         }
