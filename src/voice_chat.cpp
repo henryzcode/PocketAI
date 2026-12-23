@@ -1,5 +1,5 @@
 #include "voice_chat.h"
-#include "secrets_gen.h"
+#include "runtime_secrets.h"
 #include "tts_engine.h"
 #include <Arduino.h>
 #include <HTTPClient.h>

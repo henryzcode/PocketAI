@@ -3,6 +3,7 @@
 #include "audio_output.h"
 #include "companion_link.h"
 #include "display_ui.h"
+#include "runtime_secrets.h"
 #include "tts_engine.h"
 #include "voice_chat.h"
 #include "wake_engine.h"
@@ -313,6 +314,7 @@ void setup() {
 
     Serial.println("\n=== PocketAI ESP32-S3 Boot ===");
     settings.load();
+    RuntimeSecrets::instance().begin(settings.companionPairPin);
 
     ui.begin(settings.lcdBrightness, settings.lcdRotation);
     ui.showBoot(settings.bootText.c_str());

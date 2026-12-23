@@ -166,6 +166,7 @@
 | `ws_port` | `int` | `8765` | `1024` ~ `65535` | PocketLink v1 WebSocket 监听端口（`ws://<ESP32_IP>:<ws_port>/ws`）。 |
 | `beacon_port` | `int` | `8766` | `0` 或 `1024` ~ `65535` | 未连手机时每 2 秒向局域网广播及手机热点网关单播发送的 UDP 自动发现端口；设为 `0` 关闭 UDP 信标。 |
 | `mdns_name` | `string` | `"pocketai"` | ASCII 主机名 | mDNS 广播名（`<mdns_name>.local`，服务 `_pocketai._tcp`），供 iOS / Android 自动发现。 |
+| `pair_pin` | `string` | `"884812"` | 任意自定义密码/PIN | 手机 App 与 ESP32 双向加密同步 `.env`（硬件 AES-256-GCM）的共享配对密码；可在 `.env` 中通过 `COMPANION_PIN` 覆盖。 |
 
 ---
 

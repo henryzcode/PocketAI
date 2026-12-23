@@ -1,4 +1,5 @@
 #include "companion_link.h"
+#include "runtime_secrets.h"
 #include <Arduino.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>
@@ -647,14 +648,14 @@ bool CompanionLink::readWsFrame(NetworkClient &client) {
         // Pong
         return true;
     } else if (opcode == 0x01) {
-        handleTextMessage(reinterpret_cast<const char *>(rxBuf_), len);
+        handleTextMessage(client, reinterpret_cast<const char *>(rxBuf_), len);
     } else if (opcode == 0x02) {
         handleBinaryMessage(rxBuf_, len);
     }
     return true;
 }
 
-void CompanionLink::handleTextMessage(const char *json, size_t len) {
+void CompanionLink::handleTextMessage(NetworkClient &client, const char *json, size_t len) {
     if (!json || len == 0) return;
     cJSON *root = cJSON_ParseWithLength(json, len);
     if (!root) return;
@@ -671,6 +672,12 @@ void CompanionLink::handleTextMessage(const char *json, size_t len) {
         return (it && cJSON_IsString(it) && it->valuestring) ? it->valuestring : def;
     };
 
+    auto getMacLower = []() -> std::string {
+        String m = WiFi.macAddress();
+        m.toLowerCase();
+        return std::string(m.c_str());
+    };
+
     if (strcmp(type, "hello") == 0) {
         const char *device = getStr("device", "");
         const char *app = getStr("app", "PocketApp");
@@ -679,15 +686,71 @@ void CompanionLink::handleTextMessage(const char *json, size_t len) {
         peerNameBuf_[sizeof(peerNameBuf_) - 1] = '\0';
         handshakeDone_ = true;
 
-        char ack[220];
+        const std::string mac = getMacLower();
+        char ack[256];
         snprintf(ack, sizeof(ack),
-                 "{\"type\":\"hello_ack\",\"device\":\"PocketAI-ESP32S3\",\"proto\":1,\"sample_rate\":%lu,\"tts_sample_rate\":%lu,\"int_heap\":%lu}",
+                 "{\"type\":\"hello_ack\",\"device\":\"PocketAI-ESP32S3\",\"mac\":\"%s\",\"proto\":1,\"sample_rate\":%lu,\"tts_sample_rate\":%lu,\"int_heap\":%lu}",
+                 mac.c_str(),
                  static_cast<unsigned long>(settings_.sampleRate),
                  static_cast<unsigned long>(settings_.ttsSampleRate),
                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
         enqueueOutbound(ack, false);
-        Serial.printf("[PocketLink] Handshake OK | peer=\"%s\" (%s)\n", peerNameBuf_, app);
+        Serial.printf("[PocketLink] Handshake OK | peer=\"%s\" (%s) | mac=%s\n",
+                      peerNameBuf_, app, mac.c_str());
         postEvent(CompanionEventType::CONNECTED, peerNameBuf_);
+    } else if (strcmp(type, "env_push") == 0) {
+        const std::string pin = RuntimeSecrets::instance().activePin(settings_.companionPairPin);
+        const std::string mac = getMacLower();
+        std::string plaintext;
+        const bool ok = RuntimeSecrets::decryptEnvPayload(
+            pin, mac, getStr("salt", ""), getStr("iv", ""), getStr("data", ""), plaintext);
+
+        std::string resp;
+        if (!ok) {
+            Serial.println("[PocketLink] env_push auth/decrypt failed (wrong PIN or tampered)");
+            resp = "{\"type\":\"env_push_ack\",\"ok\":false,\"updated\":0,\"message\":\"配对密码错误或数据校验失败\"}";
+        } else {
+            bool wifiChanged = false;
+            const int updated = RuntimeSecrets::instance().applyEnvJsonAndPersist(
+                plaintext.data(), plaintext.size(), &wifiChanged);
+            if (updated >= 0) {
+                char buf[220];
+                snprintf(buf, sizeof(buf),
+                         "{\"type\":\"env_push_ack\",\"ok\":true,\"updated\":%d,\"wifi_changed\":%s,\"message\":\"已加密同步 %d 项配置到 NVS%s\"}",
+                         updated, wifiChanged ? "true" : "false", updated,
+                         wifiChanged ? "（Wi-Fi 变更重启生效）" : "（已即时生效）");
+                resp = buf;
+                postEvent(CompanionEventType::SUBTITLE, "已收到手机加密 .env 配置");
+            } else {
+                resp = "{\"type\":\"env_push_ack\",\"ok\":false,\"updated\":0,\"message\":\"配置 JSON 格式无效\"}";
+            }
+        }
+        sendWsFrame(client, 0x01, reinterpret_cast<const uint8_t *>(resp.data()), resp.size());
+    } else if (strcmp(type, "env_pull") == 0) {
+        const std::string pin = RuntimeSecrets::instance().activePin(settings_.companionPairPin);
+        const std::string mac = getMacLower();
+        std::string challenge;
+        const bool authOk = RuntimeSecrets::decryptEnvPayload(
+            pin, mac, getStr("salt", ""), getStr("iv", ""), getStr("data", ""), challenge);
+
+        std::string resp;
+        if (!authOk) {
+            Serial.println("[PocketLink] env_pull auth failed (wrong PIN)");
+            resp = "{\"type\":\"env_pull_resp\",\"ok\":false,\"message\":\"配对密码错误，拒绝导出 .env\"}";
+        } else {
+            const std::string envJson = RuntimeSecrets::instance().exportEnvJson();
+            std::string saltB64, ivB64, dataB64;
+            if (RuntimeSecrets::encryptEnvPayload(pin, mac, envJson, saltB64, ivB64, dataB64)) {
+                resp.reserve(saltB64.size() + ivB64.size() + dataB64.size() + 128);
+                resp = "{\"type\":\"env_pull_resp\",\"ok\":true,\"alg\":\"aes-256-gcm\",\"salt\":\"" +
+                       saltB64 + "\",\"iv\":\"" + ivB64 + "\",\"data\":\"" + dataB64 + "\"}";
+                Serial.printf("[PocketLink] Sent AES-256-GCM encrypted .env (%u B ct)\n",
+                              static_cast<unsigned>(dataB64.size()));
+            } else {
+                resp = "{\"type\":\"env_pull_resp\",\"ok\":false,\"message\":\"ESP32 加密失败\"}";
+            }
+        }
+        sendWsFrame(client, 0x01, reinterpret_cast<const uint8_t *>(resp.data()), resp.size());
     } else if (strcmp(type, "ping") == 0) {
         const cJSON *tsItem = cJSON_GetObjectItemCaseSensitive(root, "ts");
         const long long ts = (tsItem && cJSON_IsNumber(tsItem)) ? static_cast<long long>(tsItem->valuedouble) : 0;

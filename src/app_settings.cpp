@@ -157,6 +157,7 @@ bool AppSettings::load() {
     const int bPort = getInt(comp, "beacon_port", companionBeaconPort);
     if (bPort > 0 && bPort <= 65535) companionBeaconPort = static_cast<uint16_t>(bPort);
     companionMdnsName = getString(comp, "mdns_name", companionMdnsName);
+    companionPairPin = getString(comp, "pair_pin", companionPairPin);
 
     cJSON_Delete(root);
     Serial.printf("[Settings] Loaded | gain=%u | ns=%d(m%d) | hpf=%d | vad_m=%d | sil=%lums\n",

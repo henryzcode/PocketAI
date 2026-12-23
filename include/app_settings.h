@@ -94,6 +94,7 @@ struct AppSettings {
     uint16_t companionWsPort = 8765;
     uint16_t companionBeaconPort = 8766;
     std::string companionMdnsName = "pocketai";
+    std::string companionPairPin = "884812";
 
     bool load();
 };
