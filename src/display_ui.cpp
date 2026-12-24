@@ -4,6 +4,12 @@
 #include <Arduino.h>
 #include <LovyanGFX.hpp>
 #include <algorithm>
+#include <cstring>
+
+extern "C" {
+extern const uint8_t _binary_assets_noto_cjk_17_aa4_bin_start[];
+extern const uint8_t _binary_assets_noto_cjk_17_aa4_bin_end[];
+}
 
 namespace {
 
@@ -128,6 +134,159 @@ uint32_t decodeUtf8(const std::string &s, size_t pos, size_t len) {
     return 0;
 }
 
+// Embedded 16-level FreeType anti-aliased Noto Sans CJK SC Medium 17px (XIP Flash, 0 B RAM)
+struct Pnf4Header {
+    uint32_t magic;
+    uint16_t glyphCount;
+    uint8_t lineHeight;
+    uint8_t spaceAdv;
+    uint8_t reserved[8];
+};
+
+struct Pnf4GlyphRec {
+    uint32_t offset;
+    uint16_t cp;
+    uint8_t w;
+    uint8_t h;
+    int8_t xOff;
+    int8_t yOff;
+    uint8_t adv;
+    uint8_t pad;
+};
+
+static_assert(sizeof(Pnf4Header) == 16, "Pnf4Header size");
+static_assert(sizeof(Pnf4GlyphRec) == 12, "Pnf4GlyphRec size");
+
+// 16-level anti-aliased RGB565 palettes on pure black background (zero runtime math)
+constexpr uint16_t kWhitePal16[16] = {
+    0x0000, 0x10A2, 0x2104, 0x31A6, 0x4208, 0x52AA, 0x630C, 0x73AE,
+    0x8430, 0x9CD3, 0xAD55, 0xBDF7, 0xCE79, 0xDF1B, 0xEF7D, 0xFFFF,
+};
+constexpr uint16_t kMutedPal16[16] = {
+    0x0000, 0x0861, 0x18C3, 0x2104, 0x3166, 0x39C7, 0x4208, 0x528A,
+    0x5AEC, 0x6B4D, 0x73AE, 0x7BF0, 0x8C71, 0x94B2, 0xA514, 0xAD55,
+};
+
+void drawPacked4Bit(lgfx::LovyanGFX &g, const uint8_t *data, int w, int h, int x, int y,
+                    const uint16_t palette[16]) {
+    if (!data || w <= 0 || h <= 0) {
+        return;
+    }
+    const int stride = (w + 1) >> 1;
+    g.startWrite();
+    for (int row = 0; row < h; ++row) {
+        const uint8_t *src = data + row * stride;
+        const int py = y + row;
+        for (int col = 0; col < w; col += 2) {
+            const uint8_t packed = src[col >> 1];
+            const uint8_t a0 = packed >> 4;
+            if (a0) {
+                g.writePixel(x + col, py, palette[a0]);
+            }
+            if (col + 1 < w) {
+                const uint8_t a1 = packed & 0x0F;
+                if (a1) {
+                    g.writePixel(x + col + 1, py, palette[a1]);
+                }
+            }
+        }
+    }
+    g.endWrite();
+}
+
+void drawGlyph4(lgfx::LovyanGFX &g, const pin_aa::Glyph4 &gl, int x, int y,
+                const uint16_t palette[16]) {
+    drawPacked4Bit(g, gl.data, gl.w, gl.h, x, y + gl.yOff, palette);
+}
+
+bool notoFindGlyph(uint16_t cp, Pnf4GlyphRec &outRec, const uint8_t *&outBitmap) {
+    const uint8_t *base = _binary_assets_noto_cjk_17_aa4_bin_start;
+    const size_t totalSize =
+        static_cast<size_t>(_binary_assets_noto_cjk_17_aa4_bin_end - base);
+    if (totalSize < sizeof(Pnf4Header)) {
+        return false;
+    }
+    Pnf4Header hdr;
+    std::memcpy(&hdr, base, sizeof(hdr));
+    if (hdr.magic != 0x34464E50U || hdr.glyphCount == 0) {
+        return false;
+    }
+    const size_t tableBytes = static_cast<size_t>(hdr.glyphCount) * sizeof(Pnf4GlyphRec);
+    if (sizeof(Pnf4Header) + tableBytes > totalSize) {
+        return false;
+    }
+    const uint8_t *tableBase = base + sizeof(Pnf4Header);
+    const uint8_t *bitmapBase = tableBase + tableBytes;
+
+    int lo = 0;
+    int hi = static_cast<int>(hdr.glyphCount) - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) >> 1;
+        Pnf4GlyphRec rec;
+        std::memcpy(&rec, tableBase + static_cast<size_t>(mid) * sizeof(Pnf4GlyphRec), sizeof(rec));
+        if (rec.cp == cp) {
+            outRec = rec;
+            outBitmap = (rec.w > 0 && rec.h > 0) ? (bitmapBase + rec.offset) : nullptr;
+            return true;
+        }
+        if (rec.cp < cp) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return false;
+}
+
+bool notoHasGlyph(uint16_t cp) {
+    Pnf4GlyphRec rec;
+    const uint8_t *bmp = nullptr;
+    return notoFindGlyph(cp, rec, bmp);
+}
+
+int notoMeasureWidth(const std::string &utf8) {
+    int width = 0;
+    size_t i = 0;
+    while (i < utf8.size()) {
+        size_t len = utf8CharLen(static_cast<unsigned char>(utf8[i]));
+        if (i + len > utf8.size()) break;
+        const uint32_t cp = decodeUtf8(utf8, i, len);
+        if (cp <= 0xFFFF) {
+            Pnf4GlyphRec rec;
+            const uint8_t *bmp = nullptr;
+            if (notoFindGlyph(static_cast<uint16_t>(cp), rec, bmp)) {
+                width += rec.adv;
+            }
+        }
+        i += len;
+    }
+    return width;
+}
+
+void notoDrawCentered(lgfx::LovyanGFX &g, const std::string &utf8, int centerX, int topY,
+                      const uint16_t palette[16]) {
+    if (utf8.empty()) return;
+    const int totalW = notoMeasureWidth(utf8);
+    int penX = centerX - totalW / 2;
+    size_t i = 0;
+    while (i < utf8.size()) {
+        size_t len = utf8CharLen(static_cast<unsigned char>(utf8[i]));
+        if (i + len > utf8.size()) break;
+        const uint32_t cp = decodeUtf8(utf8, i, len);
+        if (cp <= 0xFFFF) {
+            Pnf4GlyphRec rec;
+            const uint8_t *bmp = nullptr;
+            if (notoFindGlyph(static_cast<uint16_t>(cp), rec, bmp)) {
+                if (bmp && rec.w > 0 && rec.h > 0) {
+                    drawPacked4Bit(g, bmp, rec.w, rec.h, penX + rec.xOff, topY + rec.yOff, palette);
+                }
+                penX += rec.adv;
+            }
+        }
+        i += len;
+    }
+}
+
 std::string sanitizeForFont(const std::string &text) {
     std::string out;
     out.reserve(text.size());
@@ -144,28 +303,14 @@ std::string sanitizeForFont(const std::string &text) {
             out.push_back(' ');
         } else if (cp < 0x20 || cp == 0x7F || cp == 0xFEFF) {
             // Skip control / BOM bytes
-        } else if (cp == 0x2026) {
-            out += "...";
-        } else if (cp == 0x2014 || cp == 0x2013) {
+        } else if (cp <= 0xFFFF && notoHasGlyph(static_cast<uint16_t>(cp))) {
+            out.append(text, i, len);
+        } else if (cp >= 0xFF01 && cp <= 0xFF5E) {
+            out.push_back(static_cast<char>(cp - 0xFEE0));
+        } else if (cp == 0x2013) {
             out.push_back('-');
-        } else if (cp == 0x00B7 || cp == 0x2022) {
-            out.push_back('.');
-        } else if (cp == 0x201C || cp == 0x201D) {
-            out.push_back('"');
-        } else if (cp == 0x2018 || cp == 0x2019) {
-            out.push_back('\'');
-        } else if (cp == 0x300C || cp == 0x300E) {
-            out.push_back('[');
-        } else if (cp == 0x300D || cp == 0x300F) {
-            out.push_back(']');
-        } else if (cp <= 0xFFFF) {
-            lgfx::FontMetrics fm;
-            fonts::efontCN_16.getDefaultMetric(&fm);
-            if (fonts::efontCN_16.updateFontMetric(&fm, static_cast<uint16_t>(cp))) {
-                out.append(text, i, len);
-            } else if (cp >= 0xFF01 && cp <= 0xFF5E) {
-                out.push_back(static_cast<char>(cp - 0xFEE0));
-            }
+        } else if (cp == 0x2022) {
+            out += "·";
         }
         i += len;
     }
@@ -222,43 +367,7 @@ void drawSmoothSlantedEyelid(lgfx::LovyanGFX &g, int x0, int x1, int topY, int y
     g.endWrite();
 }
 
-// 16-level anti-aliased RGB565 palettes on pure black background (zero runtime math)
-constexpr uint16_t kWhitePal16[16] = {
-    0x0000, 0x10A2, 0x2104, 0x31A6, 0x4208, 0x52AA, 0x630C, 0x73AE,
-    0x8430, 0x9CD3, 0xAD55, 0xBDF7, 0xCE79, 0xDF1B, 0xEF7D, 0xFFFF,
-};
-constexpr uint16_t kMutedPal16[16] = {
-    0x0000, 0x0861, 0x18C3, 0x2104, 0x3166, 0x39C7, 0x4208, 0x528A,
-    0x5AEC, 0x6B4D, 0x73AE, 0x7BF0, 0x8C71, 0x94B2, 0xA514, 0xAD55,
-};
-
-void drawGlyph4(lgfx::LovyanGFX &g, const pin_aa::Glyph4 &gl, int x, int y,
-                const uint16_t palette[16]) {
-    const int w = gl.w;
-    const int h = gl.h;
-    const int stride = (w + 1) >> 1;
-    const int baseY = y + gl.yOff;
-    g.startWrite();
-    for (int row = 0; row < h; ++row) {
-        const uint8_t *src = gl.data + row * stride;
-        const int py = baseY + row;
-        for (int col = 0; col < w; col += 2) {
-            const uint8_t packed = src[col >> 1];
-            const uint8_t a0 = packed >> 4;
-            if (a0) {
-                g.writePixel(x + col, py, palette[a0]);
-            }
-            if (col + 1 < w) {
-                const uint8_t a1 = packed & 0x0F;
-                if (a1) {
-                    g.writePixel(x + col + 1, py, palette[a1]);
-                }
-            }
-        }
-    }
-    g.endWrite();
-}
-
+// 16-level AA palettes & drawGlyph4 are defined above alongside NotoFont4.
 }  // namespace
 
 void DisplayUI::begin(uint8_t brightness, uint8_t rotation) {
@@ -274,12 +383,6 @@ void DisplayUI::begin(uint8_t brightness, uint8_t rotation) {
     canvas.setColorDepth(16);
     canvas.setPsram(true);
     spriteReady = canvas.createSprite(pins::LCD_WIDTH, pins::LCD_HEIGHT);
-    if (spriteReady) {
-        canvas.setFont(&fonts::efontCN_16);
-        canvas.setTextSize(1.0f);
-    }
-    tft.setFont(&fonts::efontCN_16);
-    tft.setTextSize(1.0f);
 }
 
 void DisplayUI::setBacklight(uint8_t level) {
@@ -332,11 +435,8 @@ void DisplayUI::showBoot(const char *text) {
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
     g.fillScreen(COL_BG);
-    g.setFont(&fonts::efontCN_16);
-    g.setTextSize(1.0f);
-    g.setTextColor(COL_WHITE, COL_BG);
-    g.setTextDatum(middle_center);
-    g.drawString((text && text[0]) ? text : "加载中……", pins::LCD_WIDTH / 2, pins::LCD_HEIGHT / 2);
+    const std::string clean = sanitizeForFont((text && text[0]) ? text : "加载中……");
+    notoDrawCentered(g, clean, pins::LCD_WIDTH / 2, pins::LCD_HEIGHT / 2 - 10, kWhitePal16);
 
     if (spriteReady) {
         canvas.pushSprite(0, 0);
@@ -350,14 +450,11 @@ void DisplayUI::showError(const char *line1, const char *line2) {
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
     g.fillScreen(COL_BG);
-    g.setFont(&fonts::efontCN_16);
-    g.setTextSize(1.0f);
-    g.setTextDatum(middle_center);
-    g.setTextColor(COL_WHITE, COL_BG);
-    g.drawString(line1 ? line1 : "初始化失败", pins::LCD_WIDTH / 2, line2 ? 106 : 120);
+    const std::string s1 = sanitizeForFont(line1 ? line1 : "初始化失败");
+    notoDrawCentered(g, s1, pins::LCD_WIDTH / 2, line2 ? 98 : 110, kWhitePal16);
     if (line2) {
-        g.setTextColor(COL_MUTED, COL_BG);
-        g.drawString(line2, pins::LCD_WIDTH / 2, 134);
+        const std::string s2 = sanitizeForFont(line2);
+        notoDrawCentered(g, s2, pins::LCD_WIDTH / 2, 126, kMutedPal16);
     }
 
     if (spriteReady) {
@@ -562,13 +659,9 @@ void DisplayUI::stepAnimation() {
 }
 
 std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWidthPx) {
-    lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
-                                     : static_cast<lgfx::LovyanGFX &>(tft);
-    g.setFont(&fonts::efontCN_16);
-    g.setTextSize(1.0f);
-
     std::vector<std::string> lines;
     std::string current;
+    int currentW = 0;
     size_t i = 0;
 
     while (i < text.size()) {
@@ -576,14 +669,23 @@ std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWid
         if (i + len > text.size()) {
             len = text.size() - i;
         }
-        std::string ch = text.substr(i, len);
-        std::string candidate = current + ch;
+        const uint32_t cp = decodeUtf8(text, i, len);
+        int chW = 0;
+        if (cp <= 0xFFFF) {
+            Pnf4GlyphRec rec;
+            const uint8_t *bmp = nullptr;
+            if (notoFindGlyph(static_cast<uint16_t>(cp), rec, bmp)) {
+                chW = rec.adv;
+            }
+        }
 
-        if (!current.empty() && g.textWidth(candidate.c_str()) > maxWidthPx) {
+        if (!current.empty() && currentW + chW > maxWidthPx) {
             lines.push_back(current);
-            current = ch;
+            current.assign(text, i, len);
+            currentW = chW;
         } else {
-            current = candidate;
+            current.append(text, i, len);
+            currentW += chW;
         }
         i += len;
     }
@@ -745,20 +847,16 @@ void DisplayUI::drawSubtitleStrip() {
         return;
     }
 
-    g.setFont(&fonts::efontCN_16);
-    g.setTextSize(1.0f);
-    g.setTextColor(hasSubtitle_ ? COL_WHITE : COL_MUTED, COL_BG);
-    g.setTextDatum(top_center);
-
     auto lines = wrapUtf8(displayStr, SUBTITLE_MAX_W);
     // Keep the latest 2 lines visible so long replies scroll smoothly while speaking
     const size_t startLine = (lines.size() > 2) ? (lines.size() - 2) : 0;
     const size_t shown = lines.size() - startLine;
-    const int startY = (shown == 1) ? (SUBTITLE_TOP + 12) : SUBTITLE_TOP;
+    const int startY = (shown == 1) ? (SUBTITLE_TOP + 11) : SUBTITLE_TOP;
+    const uint16_t *pal = hasSubtitle_ ? kWhitePal16 : kMutedPal16;
 
     for (size_t i = 0; i < shown; ++i) {
-        g.drawString(lines[startLine + i].c_str(), pins::LCD_WIDTH / 2,
-                     startY + static_cast<int>(i) * SUBTITLE_LINE_H);
+        notoDrawCentered(g, lines[startLine + i], pins::LCD_WIDTH / 2,
+                         startY + static_cast<int>(i) * SUBTITLE_LINE_H, pal);
     }
 }
 
@@ -866,16 +964,12 @@ void DisplayUI::showArtwork(const uint16_t *rgb565, int w, int h, const char *ca
 
     if (caption && caption[0] != '\0') {
         const std::string clean = sanitizeForFont(caption);
-        g.setFont(&fonts::efontCN_16);
-        g.setTextSize(1.0f);
-        g.setTextColor(COL_WHITE, COL_BG);
-        g.setTextDatum(top_center);
         auto lines = wrapUtf8(clean, SUBTITLE_MAX_W);
         const int capTop = std::min(y + drawH + 10, pins::LCD_HEIGHT - 44);
         const size_t maxLines = std::min<size_t>(2, lines.size());
         for (size_t i = 0; i < maxLines; ++i) {
-            g.drawString(lines[i].c_str(), pins::LCD_WIDTH / 2,
-                         capTop + static_cast<int>(i) * SUBTITLE_LINE_H);
+            notoDrawCentered(g, lines[i], pins::LCD_WIDTH / 2,
+                             capTop + static_cast<int>(i) * SUBTITLE_LINE_H, kWhitePal16);
         }
     }
 
