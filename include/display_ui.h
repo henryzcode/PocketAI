@@ -21,6 +21,10 @@ class DisplayUI {
 
     void showBoot(const char *text = "加载中……");
     void showError(const char *line1, const char *line2 = nullptr);
+    void showPairingPin(const char *pin6);
+    void showArtwork(const uint16_t *rgb565, int w, int h, const char *caption = nullptr);
+    void clearOverlay();
+    bool isOverlayActive() const { return overlayActive_; }
 
     void setFaceMode(FaceMode mode);
     FaceMode faceMode() const { return faceMode_; }
@@ -82,6 +86,7 @@ class DisplayUI {
     int lastDrawnAnimY_ = 999;
 
     bool faceVisible_ = false;
+    bool overlayActive_ = false;
     uint8_t baseBrightness_ = 200;
     uint8_t curBrightness_ = 200;
     bool screenSleeping_ = false;
