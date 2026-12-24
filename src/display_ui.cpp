@@ -1,4 +1,5 @@
 #include "display_ui.h"
+#include "pin_font_aa.h"
 #include "pins.h"
 #include <Arduino.h>
 #include <LovyanGFX.hpp>
@@ -217,6 +218,43 @@ void drawSmoothSlantedEyelid(lgfx::LovyanGFX &g, int x0, int x1, int topY, int y
             }
         }
         yFixed += dyFixed;
+    }
+    g.endWrite();
+}
+
+// 16-level anti-aliased RGB565 palettes on pure black background (zero runtime math)
+constexpr uint16_t kWhitePal16[16] = {
+    0x0000, 0x10A2, 0x2104, 0x31A6, 0x4208, 0x52AA, 0x630C, 0x73AE,
+    0x8430, 0x9CD3, 0xAD55, 0xBDF7, 0xCE79, 0xDF1B, 0xEF7D, 0xFFFF,
+};
+constexpr uint16_t kMutedPal16[16] = {
+    0x0000, 0x0861, 0x18C3, 0x2104, 0x3166, 0x39C7, 0x4208, 0x528A,
+    0x5AEC, 0x6B4D, 0x73AE, 0x7BF0, 0x8C71, 0x94B2, 0xA514, 0xAD55,
+};
+
+void drawGlyph4(lgfx::LovyanGFX &g, const pin_aa::Glyph4 &gl, int x, int y,
+                const uint16_t palette[16]) {
+    const int w = gl.w;
+    const int h = gl.h;
+    const int stride = (w + 1) >> 1;
+    const int baseY = y + gl.yOff;
+    g.startWrite();
+    for (int row = 0; row < h; ++row) {
+        const uint8_t *src = gl.data + row * stride;
+        const int py = baseY + row;
+        for (int col = 0; col < w; col += 2) {
+            const uint8_t packed = src[col >> 1];
+            const uint8_t a0 = packed >> 4;
+            if (a0) {
+                g.writePixel(x + col, py, palette[a0]);
+            }
+            if (col + 1 < w) {
+                const uint8_t a1 = packed & 0x0F;
+                if (a1) {
+                    g.writePixel(x + col + 1, py, palette[a1]);
+                }
+            }
+        }
     }
     g.endWrite();
 }
@@ -758,48 +796,48 @@ void DisplayUI::showPairingPin(const char *pin6) {
                                      : static_cast<lgfx::LovyanGFX &>(tft);
     g.fillScreen(COL_BG);
 
-    // Subtle anti-aliased padded frame keeping generous edge margin (14 px outer + 10 px inner = 24 px padding)
-    constexpr int FRAME_PAD = 14;
+    // Subtle anti-aliased rounded frame keeping generous outer + inner padding
+    constexpr int FRAME_PAD = 12;
     drawSmoothBorderRoundRect(g, FRAME_PAD, FRAME_PAD, pins::LCD_WIDTH - FRAME_PAD * 2,
                               pins::LCD_HEIGHT - FRAME_PAD * 2, 18, 2, 0x39E7, COL_BG);
 
-    // Compact header label inside top padding
-    g.setFont(&fonts::efontCN_16);
-    g.setTextSize(1.0f);
-    g.setTextColor(COL_MUTED, COL_BG);
-    g.setTextDatum(top_center);
-    g.drawString("手机配对码", pins::LCD_WIDTH / 2, 22);
+    // 16-level FreeType anti-aliased Chinese header label ("手机配对码")
+    const int hdrX = (pins::LCD_WIDTH - pin_aa::kHeaderLabel.w) / 2;
+    drawGlyph4(g, pin_aa::kHeaderLabel, hdrX, 22, kMutedPal16);
 
-    // Split 6 digits into two 3-digit rows so digits can fill almost the entire padded screen
-    std::string pinStr(pin6);
-    std::string row1 = (pinStr.size() >= 3) ? pinStr.substr(0, 3) : pinStr;
-    std::string row2 = (pinStr.size() > 3) ? pinStr.substr(3, 3) : "";
-
-    g.setFont(&fonts::Font8);
-    g.setTextSize(1.0f);
-    const int rawW = std::max(1, static_cast<int>(g.textWidth("888")));
-    const int rawH = std::max(1, static_cast<int>(g.fontHeight()));
-    // Leave 24 px padding left/right (maxW = 192) and clear top/bottom margins (maxRowH = 76)
-    const float scaleW = 192.0f / static_cast<float>(rawW);
-    const float scaleH = 76.0f / static_cast<float>(rawH);
-    float scale = std::min(scaleW, scaleH);
-    // Snap near-1.0 bitmap scale to exact 1.0f to eliminate fractional pixel-row duplication
-    if (scale >= 0.95f && scale <= 1.08f) {
-        scale = 1.0f;
+    // Extract digits and split into two balanced 3-digit rows using 16-level AA NotoSans-Bold glyphs
+    std::string digits;
+    for (const char *p = pin6; *p != '\0' && digits.size() < 6; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            digits.push_back(*p);
+        }
+    }
+    if (digits.empty()) {
+        if (spriteReady) canvas.pushSprite(0, 0);
+        return;
     }
 
-    g.setTextSize(scale, scale);
-    g.setTextColor(COL_WHITE, COL_BG);
-    g.setTextDatum(middle_center);
+    auto drawDigitRow = [&](const std::string &row, int topY) {
+        constexpr int kGap = 12;
+        const int n = static_cast<int>(row.size());
+        const int totalW = n * pin_aa::DIGIT_CELL_W + (n - 1) * kGap;
+        int curX = (pins::LCD_WIDTH - totalW) / 2;
+        for (char c : row) {
+            const pin_aa::Glyph4 &gl = pin_aa::kDigits[c - '0'];
+            const int gx = curX + (pin_aa::DIGIT_CELL_W - gl.w) / 2;
+            drawGlyph4(g, gl, gx, topY, kWhitePal16);
+            curX += pin_aa::DIGIT_CELL_W + kGap;
+        }
+    };
 
-    if (row2.empty()) {
-        g.drawString(row1.c_str(), pins::LCD_WIDTH / 2, pins::LCD_HEIGHT / 2 + 8);
+    if (digits.size() <= 3) {
+        const int singleY = 44 + (pins::LCD_HEIGHT - 56 - pin_aa::DIGIT_CELL_H) / 2;
+        drawDigitRow(digits, singleY);
     } else {
-        g.drawString(row1.c_str(), pins::LCD_WIDTH / 2, 86);
-        g.drawString(row2.c_str(), pins::LCD_WIDTH / 2, 168);
+        drawDigitRow(digits.substr(0, 3), 52);
+        drawDigitRow(digits.substr(3), 137);
     }
 
-    g.setTextSize(1.0f);
     if (spriteReady) {
         canvas.pushSprite(0, 0);
     }
