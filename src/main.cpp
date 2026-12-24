@@ -39,6 +39,7 @@ FaceMode companionEndFace = FaceMode::HAPPY;
 uint32_t companionLastEvtMs = 0;
 uint32_t overlayClearAtMs = 0;
 bool overlayIsArtwork = false;
+std::string pendingScreenPin;
 bool ttsSyncActive = false;
 uint32_t ttsFirstDeltaMs = 0;
 uint32_t idleClearSubtitleAtMs = 0;
@@ -128,6 +129,15 @@ void enterIdle(bool holdSubtitle = false) {
     wakeEngine.setMultiNetPaused(false);
     wakeEngine.resetVad();
     wakeEngine.setWakeWordEnabled(true);
+
+    if (!pendingScreenPin.empty()) {
+        const std::string pin = pendingScreenPin;
+        pendingScreenPin.clear();
+        overlayIsArtwork = false;
+        overlayClearAtMs = millis() + 25000U;
+        idleSinceMs = millis();
+        ui.showPairingPin(pin.c_str());
+    }
 }
 
 void enterListening(const WakeEvent *wakeEvt = nullptr) {
@@ -228,10 +238,14 @@ void handleCompanionEvents(uint32_t now) {
             case CompanionEventType::SHOW_PIN:
                 wakeFromSleepIfNeeded();
                 if (appState == AppState::IDLE) {
+                    pendingScreenPin.clear();
                     overlayIsArtwork = false;
                     overlayClearAtMs = now + 25000U;
                     idleSinceMs = now;
                     ui.showPairingPin(cevt.text);
+                } else {
+                    // Phone connected while boot greeting/processing was active: display giant PIN as soon as IDLE
+                    pendingScreenPin = cevt.text;
                 }
                 break;
 

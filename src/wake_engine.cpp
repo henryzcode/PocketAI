@@ -189,7 +189,7 @@ bool WakeEngine::initChineseMultiNet(const AppSettings &settings) {
     esp_mn_commands_alloc(multinet_, mnData_);
     esp_mn_commands_clear();
     for (const auto &p : phrases_) {
-        esp_mn_commands_add(p.id, p.pinyin.c_str());
+        esp_mn_commands_phoneme_add(p.id, p.pinyin.c_str(), p.pinyin.c_str());
     }
     esp_mn_commands_update();
 
