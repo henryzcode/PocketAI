@@ -47,6 +47,8 @@ class DisplayUI {
     bool isScreenSleeping() const { return screenSleeping_; }
 
   private:
+    void drawFace(int &outBoxX, int &outBoxY, int &outBoxW, int &outBoxH);
+    void renderFaceOnly();
     void drawSubtitleStrip();
     void renderSubtitleOnly();
     std::vector<std::string> wrapUtf8(const std::string &text, int maxWidthPx);
@@ -86,6 +88,11 @@ class DisplayUI {
     int lastDrawnAnimY_ = 999;
 
     bool faceVisible_ = false;
+    bool fullFrameValid_ = false;
+    int lastFaceBoxX_ = 0;
+    int lastFaceBoxY_ = 0;
+    int lastFaceBoxW_ = 0;
+    int lastFaceBoxH_ = 0;
     bool overlayActive_ = false;
     uint8_t baseBrightness_ = 200;
     uint8_t curBrightness_ = 200;

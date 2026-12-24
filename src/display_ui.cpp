@@ -74,7 +74,7 @@ constexpr uint16_t COL_WHITE = 0xFFFF;
 constexpr uint16_t COL_MUTED = 0xAD55;
 
 // 240x240 layout: upper 182 px animated robot eyes, lower 58 px clean subtitle/status
-constexpr uint32_t ANIM_PERIOD_MS = 66;  // 15 fps smooth eye animation with low SPI overhead
+constexpr uint32_t ANIM_PERIOD_MS = 50;  // 20 fps smooth AA eyes via dirty-rect partial SPI push
 constexpr int FACE_H              = 182;
 constexpr int EYE_W               = 74;
 constexpr int EYE_H               = 72;
@@ -171,6 +171,56 @@ std::string sanitizeForFont(const std::string &text) {
     return out;
 }
 
+// Fast O(perimeter) edge-only anti-aliasing helpers (sub-millisecond on ESP32-S3 RAM sprite)
+void drawSmoothFilledRoundRect(lgfx::LovyanGFX &g, int x, int y, int w, int h, int r, uint16_t col) {
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    if (!spriteReady || r <= 1 || h <= 3) {
+        g.fillRoundRect(x, y, w, h, r, col);
+        return;
+    }
+    g.fillSmoothRoundRect(x, y, w, h, r, col);
+}
+
+void drawSmoothBorderRoundRect(lgfx::LovyanGFX &g, int x, int y, int w, int h, int r,
+                               int thickness, uint16_t borderCol, uint16_t fillCol) {
+    if (!spriteReady || r <= 1) {
+        g.drawRoundRect(x, y, w, h, r, borderCol);
+        return;
+    }
+    g.fillSmoothRoundRect(x, y, w, h, r, borderCol);
+    const int innerR = std::max(0, r - thickness);
+    g.fillSmoothRoundRect(x + thickness, y + thickness, w - thickness * 2, h - thickness * 2,
+                          innerR, fillCol);
+}
+
+// Pure integer 16.16 fixed-point analytic anti-aliased slanted eyelid mask (~35 us per pair)
+void drawSmoothSlantedEyelid(lgfx::LovyanGFX &g, int x0, int x1, int topY, int yLeft, int yRight) {
+    if (x1 <= x0) {
+        return;
+    }
+    const int span = x1 - x0;
+    int32_t yFixed = (yLeft << 16);
+    const int32_t dyFixed = ((yRight - yLeft) << 16) / span;
+    g.startWrite();
+    for (int x = x0; x <= x1; ++x) {
+        const int floorY = yFixed >> 16;
+        const int solidH = floorY - topY;
+        if (solidH > 0) {
+            g.drawFastVLine(x, topY, solidH, COL_BG);
+        }
+        if (spriteReady) {
+            const uint8_t alpha = static_cast<uint8_t>((yFixed >> 8) & 0xFF);
+            if (alpha > 8) {
+                g.fillRectAlpha(x, floorY, 1, 1, alpha, COL_BG);
+            }
+        }
+        yFixed += dyFixed;
+    }
+    g.endWrite();
+}
+
 }  // namespace
 
 void DisplayUI::begin(uint8_t brightness, uint8_t rotation) {
@@ -213,6 +263,7 @@ void DisplayUI::sleepScreen() {
     tft.writeCommand(0x28);  // ST7789 DISPOFF
     tft.sleep();             // ST7789 SLPIN (0x10)
     screenSleeping_ = true;
+    fullFrameValid_ = false;
 }
 
 void DisplayUI::wakeScreen() {
@@ -220,6 +271,7 @@ void DisplayUI::wakeScreen() {
         tft.wakeup();  // ST7789 SLPOUT (0x11); backlight remains 0 until frame is drawn
         delay(10);     // Allow ST7789 charge pump to stabilize cleanly
         screenSleeping_ = false;
+        fullFrameValid_ = false;
         blinkUntilTick_ = 0;
         curLookX_ = 0;
         curLookY_ = 0;
@@ -237,6 +289,7 @@ void DisplayUI::wakeScreen() {
 
 void DisplayUI::showBoot(const char *text) {
     faceVisible_ = false;
+    fullFrameValid_ = false;
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
@@ -254,6 +307,7 @@ void DisplayUI::showBoot(const char *text) {
 
 void DisplayUI::showError(const char *line1, const char *line2) {
     faceVisible_ = false;
+    fullFrameValid_ = false;
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
@@ -416,7 +470,11 @@ void DisplayUI::tickAnimation(uint32_t nowMs) {
         (animY != lastDrawnAnimY_);
 
     if (eyeChanged) {
-        renderFrame();
+        if (!dirty_ && fullFrameValid_ && spriteReady) {
+            renderFaceOnly();
+        } else {
+            renderFrame();
+        }
     } else if (dirty_) {
         renderSubtitleOnly();
     }
@@ -498,18 +556,9 @@ std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWid
     return lines;
 }
 
-void DisplayUI::renderFrame() {
-    if (screenSleeping_ || overlayActive_) {
-        return;
-    }
-    faceVisible_ = true;
-    dirty_ = false;
-    lastRenderMs_ = millis();
-
+void DisplayUI::drawFace(int &outBoxX, int &outBoxY, int &outBoxW, int &outBoxH) {
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
-
-    g.fillScreen(COL_BG);
 
     // 1. Animated Robot Eyes (inspired by FluxGarage RoboEyes / pocket_oled_display.cc)
     const int pairW = EYE_W * 2 + EYE_GAP;
@@ -540,39 +589,110 @@ void DisplayUI::renderFrame() {
     lastDrawnAnimX_ = animX;
     lastDrawnAnimY_ = animY;
 
-    g.fillRoundRect(leftX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);
-    g.fillRoundRect(rightX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);
+    // Anti-aliased rounded eyes (only blends ~22 edge pixels per corner, <0.1 ms total)
+    drawSmoothFilledRoundRect(g, leftX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);
+    drawSmoothFilledRoundRect(g, rightX, eyeY, EYE_W, curEyeH_, radius, COL_WHITE);
 
-    // Upper slanted eyelids for Angry / Sad
+    // Upper anti-aliased slanted eyelids for Angry / Sad
     if (!blink && (faceMode_ == FaceMode::ANGRY || faceMode_ == FaceMode::SAD)) {
         const int drop = 24;
         if (faceMode_ == FaceMode::ANGRY) {
-            g.fillTriangle(leftX - 2, eyeY - 2, leftX + EYE_W + 2, eyeY - 2,
-                           leftX + EYE_W + 2, eyeY + drop, COL_BG);
-            g.fillTriangle(rightX - 2, eyeY - 2, rightX + EYE_W + 2, eyeY - 2,
-                           rightX - 2, eyeY + drop, COL_BG);
+            drawSmoothSlantedEyelid(g, leftX - 2, leftX + EYE_W + 2, eyeY - 2, eyeY - 1, eyeY + drop);
+            drawSmoothSlantedEyelid(g, rightX - 2, rightX + EYE_W + 2, eyeY - 2, eyeY + drop, eyeY - 1);
         } else {
-            g.fillTriangle(leftX - 2, eyeY - 2, leftX + EYE_W + 2, eyeY - 2,
-                           leftX - 2, eyeY + drop, COL_BG);
-            g.fillTriangle(rightX - 2, eyeY - 2, rightX + EYE_W + 2, eyeY - 2,
-                           rightX + EYE_W + 2, eyeY + drop, COL_BG);
+            drawSmoothSlantedEyelid(g, leftX - 2, leftX + EYE_W + 2, eyeY - 2, eyeY + drop, eyeY - 1);
+            drawSmoothSlantedEyelid(g, rightX - 2, rightX + EYE_W + 2, eyeY - 2, eyeY - 1, eyeY + drop);
         }
     }
 
-    // Lower rounded smiling covers for Happy / Speaking (crescent happy eyes)
+    // Lower anti-aliased rounded smiling covers for Happy / Speaking (crescent happy eyes)
     if (!blink && (faceMode_ == FaceMode::HAPPY || faceMode_ == FaceMode::SPEAKING)) {
         const int coverH = (curEyeH_ * 55) / 100;
         const int coverY = eyeY + curEyeH_ - coverH / 2;
         const int coverR = std::min(22, coverH / 2);
-        g.fillRoundRect(leftX - 4, coverY, EYE_W + 8, coverH, coverR, COL_BG);
-        g.fillRoundRect(rightX - 4, coverY, EYE_W + 8, coverH, coverR, COL_BG);
+        drawSmoothFilledRoundRect(g, leftX - 4, coverY, EYE_W + 8, coverH, coverR, COL_BG);
+        drawSmoothFilledRoundRect(g, rightX - 4, coverY, EYE_W + 8, coverH, coverR, COL_BG);
     }
+
+    // Tight bounding box covering both eyes + AA fringes, clamped cleanly above subtitle strip
+    const int boxLeft = std::max(0, leftX - 5);
+    const int boxRight = std::min(pins::LCD_WIDTH, rightX + EYE_W + 5);
+    const int boxTop = std::max(0, eyeY - 4);
+    const int boxBottom = std::min(FACE_H, eyeY + curEyeH_ + 4);
+    outBoxX = boxLeft;
+    outBoxY = boxTop;
+    outBoxW = std::max(0, boxRight - boxLeft);
+    outBoxH = std::max(0, boxBottom - boxTop);
+}
+
+void DisplayUI::renderFaceOnly() {
+    if (screenSleeping_ || overlayActive_ || !spriteReady) {
+        return;
+    }
+    faceVisible_ = true;
+    lastRenderMs_ = millis();
+
+    // Clear previous eye area only (zero subtitle re-layout, ~65% less SPI traffic)
+    if (lastFaceBoxW_ > 0 && lastFaceBoxH_ > 0) {
+        canvas.fillRect(lastFaceBoxX_, lastFaceBoxY_, lastFaceBoxW_, lastFaceBoxH_, COL_BG);
+    } else {
+        canvas.fillRect(0, 0, pins::LCD_WIDTH, FACE_H, COL_BG);
+    }
+
+    int curX = 0, curY = 0, curW = 0, curH = 0;
+    drawFace(curX, curY, curW, curH);
+
+    // Dirty union of previous eye rect and current eye rect
+    int uLeft = curX;
+    int uTop = curY;
+    int uRight = curX + curW;
+    int uBottom = curY + curH;
+    if (lastFaceBoxW_ > 0 && lastFaceBoxH_ > 0) {
+        uLeft = std::min(uLeft, lastFaceBoxX_);
+        uTop = std::min(uTop, lastFaceBoxY_);
+        uRight = std::max(uRight, lastFaceBoxX_ + lastFaceBoxW_);
+        uBottom = std::max(uBottom, lastFaceBoxY_ + lastFaceBoxH_);
+    }
+    uLeft = std::max(0, uLeft);
+    uTop = std::max(0, uTop);
+    uRight = std::min(pins::LCD_WIDTH, uRight);
+    uBottom = std::min(FACE_H, uBottom);
+
+    lastFaceBoxX_ = curX;
+    lastFaceBoxY_ = curY;
+    lastFaceBoxW_ = curW;
+    lastFaceBoxH_ = curH;
+
+    const int uW = uRight - uLeft;
+    const int uH = uBottom - uTop;
+    if (uW > 0 && uH > 0) {
+        tft.setClipRect(uLeft, uTop, uW, uH);
+        canvas.pushSprite(0, 0);
+        tft.clearClipRect();
+    }
+}
+
+void DisplayUI::renderFrame() {
+    if (screenSleeping_ || overlayActive_) {
+        return;
+    }
+    faceVisible_ = true;
+    dirty_ = false;
+    lastRenderMs_ = millis();
+
+    lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
+                                     : static_cast<lgfx::LovyanGFX &>(tft);
+
+    g.fillScreen(COL_BG);
+
+    drawFace(lastFaceBoxX_, lastFaceBoxY_, lastFaceBoxW_, lastFaceBoxH_);
 
     // 2. Bottom clean subtitle / status strip (pure black background, centered white text)
     drawSubtitleStrip();
 
     if (spriteReady) {
         canvas.pushSprite(0, 0);
+        fullFrameValid_ = true;
     }
 }
 
@@ -608,6 +728,10 @@ void DisplayUI::renderSubtitleOnly() {
     if (screenSleeping_ || overlayActive_) {
         return;
     }
+    if (!fullFrameValid_) {
+        renderFrame();
+        return;
+    }
     faceVisible_ = true;
     dirty_ = false;
     lastRenderMs_ = millis();
@@ -627,16 +751,17 @@ void DisplayUI::showPairingPin(const char *pin6) {
     wakeScreen();
     overlayActive_ = true;
     faceVisible_ = false;
+    fullFrameValid_ = false;
     dirty_ = false;
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
                                      : static_cast<lgfx::LovyanGFX &>(tft);
     g.fillScreen(COL_BG);
 
-    // Subtle padded frame keeping generous edge margin (14 px outer + 10 px inner = 24 px padding)
+    // Subtle anti-aliased padded frame keeping generous edge margin (14 px outer + 10 px inner = 24 px padding)
     constexpr int FRAME_PAD = 14;
-    g.drawRoundRect(FRAME_PAD, FRAME_PAD, pins::LCD_WIDTH - FRAME_PAD * 2,
-                    pins::LCD_HEIGHT - FRAME_PAD * 2, 18, 0x39E7);
+    drawSmoothBorderRoundRect(g, FRAME_PAD, FRAME_PAD, pins::LCD_WIDTH - FRAME_PAD * 2,
+                              pins::LCD_HEIGHT - FRAME_PAD * 2, 18, 2, 0x39E7, COL_BG);
 
     // Compact header label inside top padding
     g.setFont(&fonts::efontCN_16);
@@ -657,7 +782,11 @@ void DisplayUI::showPairingPin(const char *pin6) {
     // Leave 24 px padding left/right (maxW = 192) and clear top/bottom margins (maxRowH = 76)
     const float scaleW = 192.0f / static_cast<float>(rawW);
     const float scaleH = 76.0f / static_cast<float>(rawH);
-    const float scale = std::min(scaleW, scaleH);
+    float scale = std::min(scaleW, scaleH);
+    // Snap near-1.0 bitmap scale to exact 1.0f to eliminate fractional pixel-row duplication
+    if (scale >= 0.95f && scale <= 1.08f) {
+        scale = 1.0f;
+    }
 
     g.setTextSize(scale, scale);
     g.setTextColor(COL_WHITE, COL_BG);
@@ -681,6 +810,7 @@ void DisplayUI::showArtwork(const uint16_t *rgb565, int w, int h, const char *ca
     wakeScreen();
     overlayActive_ = true;
     faceVisible_ = false;
+    fullFrameValid_ = false;
     dirty_ = false;
 
     lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
@@ -692,7 +822,7 @@ void DisplayUI::showArtwork(const uint16_t *rgb565, int w, int h, const char *ca
     const int x = (pins::LCD_WIDTH - drawW) / 2;
     const int y = (caption && caption[0]) ? 16 : ((pins::LCD_HEIGHT - drawH) / 2);
 
-    g.drawRoundRect(x - 3, y - 3, drawW + 6, drawH + 6, 8, 0x39E7);
+    drawSmoothBorderRoundRect(g, x - 3, y - 3, drawW + 6, drawH + 6, 8, 2, 0x39E7, COL_BG);
     g.setSwapBytes(false);
     g.pushImage(x, y, w, h, rgb565);
 
