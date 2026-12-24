@@ -212,6 +212,8 @@ bool CompanionLink::begin(const AppSettings &settings, AudioOutput &audioOut) {
         heap_caps_malloc(DOWNLINK_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     rxBuf_ = static_cast<uint8_t *>(
         heap_caps_malloc(RX_FRAME_MAX + 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    imgBuf_ = static_cast<uint8_t *>(
+        heap_caps_malloc(ARTWORK_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!upRing_ || !downRing_ || !rxBuf_) {
         Serial.println("[PocketLink] PSRAM buffer allocation failed");
         return false;
@@ -850,7 +852,32 @@ void CompanionLink::handleTextMessage(NetworkClient &client, const char *json, s
     } else if (strcmp(type, "tts_end") == 0) {
         ttsEndReceived_ = true;
         FaceMode face = parseFaceMode(getStr("face", "happy"), FaceMode::HAPPY);
-        postEvent(CompanionEventType::TTS_END, getStr("status", ""), face);
+        const cJSON *keep = cJSON_GetObjectItemCaseSensitive(root, "keep_turn");
+        const bool keepTurn = (keep && cJSON_IsTrue(keep));
+        postEvent(CompanionEventType::TTS_END, getStr("status", ""), face, 0, keepTurn);
+    } else if (strcmp(type, "img_start") == 0) {
+        const cJSON *wItem = cJSON_GetObjectItemCaseSensitive(root, "width");
+        const cJSON *hItem = cJSON_GetObjectItemCaseSensitive(root, "height");
+        const int w = (wItem && cJSON_IsNumber(wItem)) ? wItem->valueint : 160;
+        const int h = (hItem && cJSON_IsNumber(hItem)) ? hItem->valueint : 160;
+        const size_t need = (w > 0 && h > 0) ? (static_cast<size_t>(w) * static_cast<size_t>(h) * 2U) : 0;
+        if (imgBuf_ && w > 0 && w <= 200 && h > 0 && h <= 200 && need <= ARTWORK_MAX_BYTES) {
+            imgWidth_ = w;
+            imgHeight_ = h;
+            imgExpectedBytes_ = need;
+            imgReceivedBytes_ = 0;
+            strncpy(imgCaption_, getStr("caption", ""), sizeof(imgCaption_) - 1);
+            imgCaption_[sizeof(imgCaption_) - 1] = '\0';
+            Serial.printf("[PocketLink] Receiving RGB565 artwork %dx%d (%u B)\n",
+                          w, h, static_cast<unsigned>(need));
+        } else {
+            imgExpectedBytes_ = 0;
+            imgReceivedBytes_ = 0;
+        }
+    } else if (strcmp(type, "img_end") == 0) {
+        if (imgBuf_ && imgExpectedBytes_ > 0 && imgReceivedBytes_ >= imgExpectedBytes_) {
+            postEvent(CompanionEventType::ARTWORK_READY, imgCaption_);
+        }
     } else if (strcmp(type, "tts_cancel") == 0) {
         stopPlayback();
         postEvent(CompanionEventType::TTS_CANCEL);
@@ -882,6 +909,20 @@ void CompanionLink::handleBinaryMessage(const uint8_t *data, size_t len) {
         }
         if ((flags & 0x01u) != 0) {
             ttsEndReceived_ = true;
+        }
+    } else if (streamType == 0x03 && imgBuf_ && imgExpectedBytes_ > 0) {
+        const uint8_t *pixels = data + 4;
+        const size_t chunkLen = len - 4;
+        const size_t remain = (imgReceivedBytes_ < imgExpectedBytes_)
+                                  ? (imgExpectedBytes_ - imgReceivedBytes_)
+                                  : 0;
+        const size_t toCopy = (chunkLen <= remain) ? chunkLen : remain;
+        if (toCopy > 0) {
+            memcpy(imgBuf_ + imgReceivedBytes_, pixels, toCopy);
+            imgReceivedBytes_ += toCopy;
+        }
+        if (((flags & 0x01u) != 0) && imgReceivedBytes_ >= imgExpectedBytes_) {
+            postEvent(CompanionEventType::ARTWORK_READY, imgCaption_);
         }
     }
 }

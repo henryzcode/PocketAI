@@ -110,11 +110,13 @@ bool WakeEngine::begin(AudioInput &audio, const AppSettings &settings) {
                                                            : settings.vadEnergyThresholdDb);
     }
 
-    if (settings.wakenetThreshold >= 0.4f && settings.wakenetThreshold <= 0.9999f) {
+    if (settings.wakenetThreshold >= 0.30f && settings.wakenetThreshold <= 0.9999f) {
         afeHandle_->set_wakenet_threshold(afeData_, 1, settings.wakenetThreshold);
         if (wnWord2_[0]) {
             afeHandle_->set_wakenet_threshold(afeData_, 2, settings.wakenetThreshold);
         }
+        Serial.printf("[WakeEngine] WakeNet9 threshold=%.2f (mode=%d)\n",
+                      settings.wakenetThreshold, settings.wakenetMode);
     }
 
     Serial.printf("[WakeEngine] After AFE IntHeap=%lu B\n",
@@ -187,7 +189,7 @@ bool WakeEngine::initChineseMultiNet(const AppSettings &settings) {
     esp_mn_commands_alloc(multinet_, mnData_);
     esp_mn_commands_clear();
     for (const auto &p : phrases_) {
-        esp_mn_commands_phoneme_add(p.id, p.pinyin.c_str(), p.pinyin.c_str());
+        esp_mn_commands_add(p.id, p.pinyin.c_str());
     }
     esp_mn_commands_update();
 

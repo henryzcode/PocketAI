@@ -389,7 +389,7 @@ uint32_t DisplayUI::nextRandom() {
 }
 
 void DisplayUI::tickAnimation(uint32_t nowMs) {
-    if (!faceVisible_ || screenSleeping_) {
+    if (!faceVisible_ || screenSleeping_ || overlayActive_) {
         return;
     }
     if (nowMs - lastAnimMs_ < ANIM_PERIOD_MS) {
@@ -499,7 +499,7 @@ std::vector<std::string> DisplayUI::wrapUtf8(const std::string &text, int maxWid
 }
 
 void DisplayUI::renderFrame() {
-    if (screenSleeping_) {
+    if (screenSleeping_ || overlayActive_) {
         return;
     }
     faceVisible_ = true;
@@ -605,7 +605,7 @@ void DisplayUI::drawSubtitleStrip() {
 }
 
 void DisplayUI::renderSubtitleOnly() {
-    if (screenSleeping_) {
+    if (screenSleeping_ || overlayActive_) {
         return;
     }
     faceVisible_ = true;
@@ -620,4 +620,104 @@ void DisplayUI::renderSubtitleOnly() {
         canvas.pushSprite(0, 0);
         tft.clearClipRect();
     }
+}
+
+void DisplayUI::showPairingPin(const char *pin6) {
+    if (!pin6 || pin6[0] == '\0') return;
+    wakeScreen();
+    overlayActive_ = true;
+    faceVisible_ = false;
+    dirty_ = false;
+
+    lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
+                                     : static_cast<lgfx::LovyanGFX &>(tft);
+    g.fillScreen(COL_BG);
+
+    // Subtle padded frame keeping generous edge margin (14 px outer + 10 px inner = 24 px padding)
+    constexpr int FRAME_PAD = 14;
+    g.drawRoundRect(FRAME_PAD, FRAME_PAD, pins::LCD_WIDTH - FRAME_PAD * 2,
+                    pins::LCD_HEIGHT - FRAME_PAD * 2, 18, 0x39E7);
+
+    // Compact header label inside top padding
+    g.setFont(&fonts::efontCN_16);
+    g.setTextSize(1.0f);
+    g.setTextColor(COL_MUTED, COL_BG);
+    g.setTextDatum(top_center);
+    g.drawString("手机配对码", pins::LCD_WIDTH / 2, 22);
+
+    // Split 6 digits into two 3-digit rows so digits can fill almost the entire padded screen
+    std::string pinStr(pin6);
+    std::string row1 = (pinStr.size() >= 3) ? pinStr.substr(0, 3) : pinStr;
+    std::string row2 = (pinStr.size() > 3) ? pinStr.substr(3, 3) : "";
+
+    g.setFont(&fonts::Font8);
+    g.setTextSize(1.0f);
+    const int rawW = std::max(1, static_cast<int>(g.textWidth("888")));
+    const int rawH = std::max(1, static_cast<int>(g.fontHeight()));
+    // Leave 24 px padding left/right (maxW = 192) and clear top/bottom margins (maxRowH = 76)
+    const float scaleW = 192.0f / static_cast<float>(rawW);
+    const float scaleH = 76.0f / static_cast<float>(rawH);
+    const float scale = std::min(scaleW, scaleH);
+
+    g.setTextSize(scale, scale);
+    g.setTextColor(COL_WHITE, COL_BG);
+    g.setTextDatum(middle_center);
+
+    if (row2.empty()) {
+        g.drawString(row1.c_str(), pins::LCD_WIDTH / 2, pins::LCD_HEIGHT / 2 + 8);
+    } else {
+        g.drawString(row1.c_str(), pins::LCD_WIDTH / 2, 86);
+        g.drawString(row2.c_str(), pins::LCD_WIDTH / 2, 168);
+    }
+
+    g.setTextSize(1.0f);
+    if (spriteReady) {
+        canvas.pushSprite(0, 0);
+    }
+}
+
+void DisplayUI::showArtwork(const uint16_t *rgb565, int w, int h, const char *caption) {
+    if (!rgb565 || w <= 0 || h <= 0) return;
+    wakeScreen();
+    overlayActive_ = true;
+    faceVisible_ = false;
+    dirty_ = false;
+
+    lgfx::LovyanGFX &g = spriteReady ? static_cast<lgfx::LovyanGFX &>(canvas)
+                                     : static_cast<lgfx::LovyanGFX &>(tft);
+    g.fillScreen(COL_BG);
+
+    const int drawW = std::min(w, pins::LCD_WIDTH - 28);
+    const int drawH = std::min(h, pins::LCD_HEIGHT - 56);
+    const int x = (pins::LCD_WIDTH - drawW) / 2;
+    const int y = (caption && caption[0]) ? 16 : ((pins::LCD_HEIGHT - drawH) / 2);
+
+    g.drawRoundRect(x - 3, y - 3, drawW + 6, drawH + 6, 8, 0x39E7);
+    g.setSwapBytes(false);
+    g.pushImage(x, y, w, h, rgb565);
+
+    if (caption && caption[0] != '\0') {
+        const std::string clean = sanitizeForFont(caption);
+        g.setFont(&fonts::efontCN_16);
+        g.setTextSize(1.0f);
+        g.setTextColor(COL_WHITE, COL_BG);
+        g.setTextDatum(top_center);
+        auto lines = wrapUtf8(clean, SUBTITLE_MAX_W);
+        const int capTop = std::min(y + drawH + 10, pins::LCD_HEIGHT - 44);
+        const size_t maxLines = std::min<size_t>(2, lines.size());
+        for (size_t i = 0; i < maxLines; ++i) {
+            g.drawString(lines[i].c_str(), pins::LCD_WIDTH / 2,
+                         capTop + static_cast<int>(i) * SUBTITLE_LINE_H);
+        }
+    }
+
+    if (spriteReady) {
+        canvas.pushSprite(0, 0);
+    }
+}
+
+void DisplayUI::clearOverlay() {
+    if (!overlayActive_) return;
+    overlayActive_ = false;
+    renderFrame();
 }

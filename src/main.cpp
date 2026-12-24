@@ -34,8 +34,11 @@ AppState appState = AppState::IDLE;
 bool workerDone = false;
 bool companionTurnActive = false;
 bool companionTtsEndSeen = false;
+bool companionKeepTurnAfterTts = false;
 FaceMode companionEndFace = FaceMode::HAPPY;
 uint32_t companionLastEvtMs = 0;
+uint32_t overlayClearAtMs = 0;
+bool overlayIsArtwork = false;
 bool ttsSyncActive = false;
 uint32_t ttsFirstDeltaMs = 0;
 uint32_t idleClearSubtitleAtMs = 0;
@@ -131,10 +134,14 @@ void enterListening(const WakeEvent *wakeEvt = nullptr) {
     appState = AppState::LISTENING;
     companionTurnActive = false;
     companionTtsEndSeen = false;
+    companionKeepTurnAfterTts = false;
+    overlayClearAtMs = 0;
+    overlayIsArtwork = false;
     ttsSyncActive = false;
     ttsFirstDeltaMs = 0;
     idleClearSubtitleAtMs = 0;
     wakeEngine.setWakeWordEnabled(false);
+    ui.clearOverlay();
     ui.setFaceMode(FaceMode::LISTENING);
     ui.setStatus("请说话");
     ui.clearSubtitle();
@@ -221,19 +228,33 @@ void handleCompanionEvents(uint32_t now) {
             case CompanionEventType::SHOW_PIN:
                 wakeFromSleepIfNeeded();
                 if (appState == AppState::IDLE) {
-                    ui.setStatus("配对码");
-                    ui.setFaceMode(FaceMode::HAPPY);
-                    ui.setSubtitle(std::string("配对码：") + cevt.text);
-                    // Hold the 6-digit PIN clearly on screen for 20 seconds so user can read & type it
-                    idleClearSubtitleAtMs = now + 20000U;
+                    overlayIsArtwork = false;
+                    overlayClearAtMs = now + 25000U;
                     idleSinceMs = now;
-                    ui.renderFrame();
+                    ui.showPairingPin(cevt.text);
                 }
                 break;
+
+            case CompanionEventType::ARTWORK_READY: {
+                wakeFromSleepIfNeeded();
+                int imgW = 0, imgH = 0;
+                const uint16_t *pixels = companionLink.artworkRgb565(imgW, imgH);
+                if (pixels && imgW > 0 && imgH > 0) {
+                    overlayIsArtwork = true;
+                    overlayClearAtMs = now + 20000U;
+                    idleSinceMs = now;
+                    ui.showArtwork(pixels, imgW, imgH, cevt.text);
+                    Serial.printf("[UI] Displayed artwork %dx%d (%s)\n", imgW, imgH, cevt.text);
+                }
+                break;
+            }
 
             case CompanionEventType::WIFI_RECONNECT: {
                 wakeFromSleepIfNeeded();
                 companionLink.stopPlayback();
+                overlayClearAtMs = 0;
+                overlayIsArtwork = false;
+                ui.clearOverlay();
                 ui.setFaceMode(FaceMode::THINKING);
                 ui.setStatus("切换Wi-Fi...");
                 ui.setSubtitle(std::string("正在连接：") + cevt.text);
@@ -260,6 +281,10 @@ void handleCompanionEvents(uint32_t now) {
 
             case CompanionEventType::STATE:
                 wakeFromSleepIfNeeded();
+                if (!overlayIsArtwork && ui.isOverlayActive()) {
+                    overlayClearAtMs = 0;
+                    ui.clearOverlay();
+                }
                 ui.setFaceMode(cevt.face);
                 if (cevt.text[0] != '\0') {
                     ui.setStatus(cevt.text);
@@ -269,6 +294,10 @@ void handleCompanionEvents(uint32_t now) {
 
             case CompanionEventType::SUBTITLE:
                 wakeFromSleepIfNeeded();
+                if (!overlayIsArtwork && ui.isOverlayActive()) {
+                    overlayClearAtMs = 0;
+                    ui.clearOverlay();
+                }
                 if (cevt.flag) {
                     ui.clearSubtitle();
                 } else {
@@ -279,6 +308,10 @@ void handleCompanionEvents(uint32_t now) {
 
             case CompanionEventType::TOOL_STATUS:
                 wakeFromSleepIfNeeded();
+                if (!overlayIsArtwork && ui.isOverlayActive()) {
+                    overlayClearAtMs = 0;
+                    ui.clearOverlay();
+                }
                 ui.setFaceMode(FaceMode::THINKING);
                 ui.setStatus(cevt.text[0] ? cevt.text : "执行工具...");
                 ui.renderFrame();
@@ -286,9 +319,14 @@ void handleCompanionEvents(uint32_t now) {
 
             case CompanionEventType::TTS_START:
                 wakeFromSleepIfNeeded();
+                if (!overlayIsArtwork && ui.isOverlayActive()) {
+                    overlayClearAtMs = 0;
+                    ui.clearOverlay();
+                }
                 appState = AppState::PROCESSING;
                 companionTurnActive = true;
                 companionTtsEndSeen = false;
+                companionKeepTurnAfterTts = false;
                 companionEndFace = FaceMode::HAPPY;
                 ttsSyncActive = true;
                 ttsFirstDeltaMs = 0;
@@ -314,6 +352,7 @@ void handleCompanionEvents(uint32_t now) {
 
             case CompanionEventType::TTS_END:
                 companionTtsEndSeen = true;
+                companionKeepTurnAfterTts = cevt.flag;
                 companionEndFace = cevt.face;
                 break;
 
@@ -467,6 +506,15 @@ void loop() {
     }
 
     if (appState == AppState::IDLE) {
+        if (overlayClearAtMs != 0 && static_cast<int32_t>(now - overlayClearAtMs) >= 0) {
+            overlayClearAtMs = 0;
+            overlayIsArtwork = false;
+            ui.setFaceMode(idleFaceMode());
+            ui.setStatus(idleHeaderStatus());
+            ui.clearSubtitle();
+            ui.clearOverlay();
+            idleSinceMs = now;
+        }
         if (idleClearSubtitleAtMs != 0 && static_cast<int32_t>(now - idleClearSubtitleAtMs) >= 0) {
             idleClearSubtitleAtMs = 0;
             ui.setFaceMode(idleFaceMode());
@@ -482,7 +530,8 @@ void loop() {
             return;
         }
 
-        if (settings.lcdSleepTimeoutMs > 0 && (now - idleSinceMs) >= settings.lcdSleepTimeoutMs) {
+        if (!ui.isOverlayActive() && settings.lcdSleepTimeoutMs > 0 &&
+            (now - idleSinceMs) >= settings.lcdSleepTimeoutMs) {
             idleClearSubtitleAtMs = 0;
             ui.setFaceMode(FaceMode::SLEEPY);
             ui.clearSubtitle();
@@ -603,8 +652,18 @@ void loop() {
 
             if (companionTtsEndSeen && !companionLink.isTtsBusy() && !ui.hasPendingStream()) {
                 ui.finishAssistantStream();
-                ui.setFaceMode(companionEndFace);
-                enterIdle(true);
+                if (companionKeepTurnAfterTts) {
+                    companionTtsEndSeen = false;
+                    companionKeepTurnAfterTts = false;
+                    ttsSyncActive = false;
+                    companionLastEvtMs = now;
+                    ui.setFaceMode(FaceMode::THINKING);
+                    ui.setStatus("执行中...");
+                    ui.renderFrame();
+                } else {
+                    ui.setFaceMode(companionEndFace);
+                    enterIdle(true);
+                }
             } else if (!companionLink.isTtsBusy() &&
                        (now - companionLastEvtMs) > COMPANION_TURN_TIMEOUT_MS) {
                 Serial.println("[PocketLink] Companion turn timed out, returning to IDLE");

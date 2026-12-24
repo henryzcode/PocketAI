@@ -49,7 +49,7 @@ Raw 16-bit signed little-endian mono PCM audio prefixed by a **4-byte header**:
 
 | Offset | Size | Field | Description |
 | --- | --- | --- | --- |
-| `0` | 1 byte | `stream_type` | `0x01` = Mic uplink (ESP32 → Phone); `0x02` = TTS downlink (Phone → ESP32) |
+| `0` | 1 byte | `stream_type` | `0x01` = Mic uplink (ESP32 → Phone); `0x02` = TTS downlink (Phone → ESP32); `0x03` = RGB565 LE artwork downlink (Phone → ESP32) |
 | `1` | 1 byte | `flags` | `0x00` = normal audio chunk; `0x01` = final chunk |
 | `2` | 2 bytes | `seq` | `uint16_t` little-endian sequence number |
 | `4` | N bytes | `pcm16` | Signed 16-bit LE mono PCM samples (recommended `1024–4096` bytes per frame) |
@@ -69,7 +69,9 @@ Raw 16-bit signed little-endian mono PCM audio prefixed by a **4-byte header**:
 | `tool_status` | `tool` (string), `status` (`running`/`done`/`error`), `summary` (string) | Shows tool execution feedback on status bar + thinking face. |
 | `tts_start` | `sample_rate` (int, default `16000`), `text` (string, optional) | Wakes screen, configures I2S speaker sample rate, starts speaking face & subtitle stream. |
 | `text_delta` | `text` (string) | Appends incremental text to subtitle stream in sync with incoming PCM audio. |
-| `tts_end` | `face` (string, optional, default `happy`), `status` (string, optional) | Marks end of TTS stream; ESP32 finishes draining PCM buffer and returns to idle (holding subtitle for 3 s). |
+| `tts_end` | `face` (string, optional, default `happy`), `status` (string, optional), `keep_turn` (bool, optional) | Marks end of TTS stream; when `keep_turn=true` (mid-operation voice narration), ESP32 returns to `THINKING` instead of `IDLE` and awaits next narration or final result. |
+| `img_start` | `width` (int, `<=200`), `height` (int, `<=200`), `caption` (string, optional) | Prepares PSRAM RGB565 buffer for `0x03` binary artwork chunks. |
+| `img_end` | — | Renders the received RGB565 artwork centered with edge padding on ESP32's 240×240 ST7789 screen. |
 | `tts_cancel` | — | Immediately stops speaker output and clears PCM buffer. |
 | `error` | `message` (string), `speak` (bool, optional) | Displays error subtitle with sad face (and optional local offline alert). |
 

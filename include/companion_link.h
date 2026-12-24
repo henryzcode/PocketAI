@@ -14,6 +14,7 @@ enum class CompanionEventType : uint8_t {
     DISCONNECTED,
     SHOW_PIN,
     WIFI_RECONNECT,
+    ARTWORK_READY,
     STATE,
     SUBTITLE,
     TOOL_STATUS,
@@ -50,6 +51,12 @@ class CompanionLink {
     void cancelAudioStream(const char *reason);
     void notifyBargeIn(const char *word);
     void stopPlayback();
+
+    const uint16_t *artworkRgb565(int &outW, int &outH) const {
+        outW = imgWidth_;
+        outH = imgHeight_;
+        return reinterpret_cast<const uint16_t *>(imgBuf_);
+    }
 
   private:
     struct OutboundMsg {
@@ -99,6 +106,7 @@ class CompanionLink {
     static constexpr size_t UPLINK_RING_BYTES = 65536;    // ~2.0 s @ 16 kHz 16-bit
     static constexpr size_t DOWNLINK_RING_BYTES = 131072; // ~4.0 s @ 16 kHz 16-bit
     static constexpr size_t RX_FRAME_MAX = 16384;
+    static constexpr size_t ARTWORK_MAX_BYTES = 200 * 200 * 2; // Up to 200x200 RGB565 in PSRAM
 
     uint8_t *upRing_ = nullptr;
     volatile size_t upHead_ = 0;
@@ -109,6 +117,12 @@ class CompanionLink {
     volatile size_t downTail_ = 0;
 
     uint8_t *rxBuf_ = nullptr;
+    uint8_t *imgBuf_ = nullptr;
+    size_t imgExpectedBytes_ = 0;
+    size_t imgReceivedBytes_ = 0;
+    int imgWidth_ = 0;
+    int imgHeight_ = 0;
+    char imgCaption_[128] = {0};
 
     portMUX_TYPE ringMux_ = portMUX_INITIALIZER_UNLOCKED;
 
